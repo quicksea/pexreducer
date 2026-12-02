@@ -107,3 +107,7 @@ quickdemo.sh    step-by-step demo; quickdemo_check.py + quickdemo_expected.yaml 
 inputs/         DSPF + CDL examples   models/     ASAP7 7nm_TT.pm (BSD 3-Clause, ASAP7 PDK)
 docs/           deck + handoff        runs/       created by the tool (git-ignored)
 ```
+
+## License
+BSD 3-Clause, see `LICENSE`. Exception: `models/7nm_TT.pm` is the ASAP7 PDK model and keeps its own BSD 3-Clause
+notice (in the file header).
