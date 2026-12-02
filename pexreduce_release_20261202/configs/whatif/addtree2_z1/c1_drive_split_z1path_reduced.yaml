@@ -1,0 +1,8 @@
+# addtree2 Z1 case 1: which stage's drive matters most for Z1? Z1 path stages 1 5 8 12 15 (driver cells XUMJ0, XUXB1,
+# XWXA1, XWXB1, XWBS1), all MOSFETs IDS0MULT 0.9, each stage alone (--each) and all together; reduced level
+mode: reduced
+scope: {stages: [1, 5, 8, 12, 15]}
+devices:
+  - {set: {IDS0MULT: 0.9}}
+sim: true
+each: true

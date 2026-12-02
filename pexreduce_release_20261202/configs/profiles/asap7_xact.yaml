@@ -1,0 +1,10 @@
+# Per-PDK profile: layer names exactly as the extractor's layer map writes them.
+# The reducer core never needs these; they are used for grouping in reports/ablations
+# and for naming. A new PDK = a new profile file (no code change).
+pdk: asap7
+extractor: calibre-xact
+ground: VSS
+layer_groups:
+  device_level: [LIG, V0LIG, LISD, V0LISD, Gate_1, N_src_drn, P_src_drn]   # FEOL/MEOL
+  gate:         [Gate_1]
+  interconnect: [M1, M2, M3, M4, M5, M6, M7, M8, M9, V1, V2, V3, V4, V5, V6, V7, V8, "VIA?"]

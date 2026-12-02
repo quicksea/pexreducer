@@ -1,0 +1,12 @@
+# netlist inserts at the polygon level (node / shape names from: explain CONFIG --stage 3 --mode polygon)
+mode: polygon
+scope: {stage: 3}                      # QN1, after XFF1 (for the MOSFET change)
+insert:
+  - {file: inserts/par_r.sp, between: [QN1:drv, XOB1.A]}                         # extra parallel strap (200 ohm)
+  - file: inserts/ser_r.sp                                                          # split the finger-1 junction:
+    subckt: ser500                                                                  # 500 ohm between the contact
+    series: {node: "QN1:62", move: [R_QN1_Gate_1_0, R_QN1_Gate_1_2]}               # and the two gate branches
+devices:
+  - {set: {IDS0MULT: 0.95}}
+sim: true
+each: true

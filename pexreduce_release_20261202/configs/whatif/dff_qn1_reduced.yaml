@@ -1,0 +1,9 @@
+# whatif example, reduced level: same idea on the 9 reduced elements of QN1
+mode: reduced
+scope: {inst: XFF1}
+scale:
+  - {layers: {M3.R: 0.5, V1.R: 0.5, V2.R: 0.5}}
+  - {elements: [R_QN1_XOB1], layers: {Gate_1.R: 0.5}}
+set:
+  C_QN1_drv: "*0.9"
+sim: true

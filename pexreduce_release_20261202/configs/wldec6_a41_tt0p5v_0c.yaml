@@ -1,0 +1,67 @@
+# pexreduce run config: WLDEC6, CLK rise -> WL41, TT 0.5 V 0 C
+# usage (from the release root):  python3 -m pexreduce run configs/wldec6_a41_tt0p5v_0c.yaml
+name: wldec6_a41_tt0p5v_0c
+
+input:
+  netlist: ../inputs/wldec6/WLDEC6_xact3d.dspf
+  format: xact-dspf
+  top: WLDEC6
+  cdl: ../inputs/wldec6/WLDEC6.cdl          # optional: cell masters + pin names (readable netlist)
+  pdk_profile: profiles/asap7_xact.yaml
+
+simulator:
+  backend: spectre
+  includes: [../models/7nm_TT.pm]   # TT
+  temp: 0
+  tran: {maxstep: 2p, errpreset: conservative}
+  jobs: 4
+
+supplies: {VDD: 0.5, VSS: 0}
+
+trigger: {pin: CLK, edge: rise, t: 1n, tr: 20p}
+window: 2n                       # 0.5 V is slow: observe 2 ns after the trigger
+
+static:                          # every static pin, one logic value each
+  CEN: 0
+
+events:
+  - name: A41
+    set:                         # A[5:0] = 101001 = 41 -> WL41
+      A5: 1
+      A4: 0
+      A3: 1
+      A2: 0
+      A1: 0
+      A0: 1
+    # shorthand, equivalent:  set: {"A[5:0]": "101001"}
+
+loads:
+  file: ../inputs/loads_wlpi.sp       # WLPI: 5f - 900 ohm - 5f (40-column WL)
+  map: {"WL*": WLPI}
+
+outputs: auto
+
+reduce:
+  lossless: true
+  tol: 0.3                      # default; list for a sweep, e.g. [0.02, 0.1, 0.3], or --tol
+  r_floor: 0
+  coupling:
+    explicit_between_toggling: true
+    cross_instance_ground_below: 10a
+  loads: keep_gates
+
+discovery: {toggle: 0.5, settle: 0.1, settle_window: 200p, reuse: true}
+
+verify:
+  enable: true
+  reference: full
+  metrics:
+    - {type: delay, from: trigger, to: output, at: [pin, far], th: 0.5}
+    - {type: slew,  at: pin, lo: 0.1, hi: 0.9}
+  target: 0.05
+  auto_tol: false
+  fail_exit_code: 1
+
+emit: {readable: true, flat: false, polygon: true, schematic: {enable: true, level: transistor, prelayout: true}, canvas: {enable: false}}
+
+output_dir: ../runs/{name}

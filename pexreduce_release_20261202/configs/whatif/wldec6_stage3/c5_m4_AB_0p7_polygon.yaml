@@ -1,0 +1,12 @@
+# wldec6 stage-3 case 5: main M4 between A and B on the stage-3 polygon chain, R -30 %, polygon level
+#   A = RDEC_CLK1:247 (after CLK1_V3_0), B = RDEC_CLK1:249 (after CLK1_M4_5)
+#   shapes between them: R_RDEC_CLK1_M4_1 .. R_RDEC_CLK1_M4_5  (from: explain CONFIG --stage 3 --mode polygon)
+mode: polygon
+scope: {stage: 3}
+set:
+  R_RDEC_CLK1_M4_1: "*0.7"
+  R_RDEC_CLK1_M4_2: "*0.7"
+  R_RDEC_CLK1_M4_3: "*0.7"
+  R_RDEC_CLK1_M4_4: "*0.7"
+  R_RDEC_CLK1_M4_5: "*0.7"
+sim: true

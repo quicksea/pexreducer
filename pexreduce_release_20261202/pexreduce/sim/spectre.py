@@ -1,0 +1,143 @@
+"""Spectre backend: build an event testbench around a SPICE-syntax subckt, run, read waveforms.
+
+Backend contract (an HSPICE/nanospice backend implements the same three functions):
+  deck(netlist, ports, event, saves, workdir) -> Path
+  run(workdir) -> None
+  waveforms(workdir) -> dict signal -> list[float] (incl. 'time')
+Top-level node names equal the subckt port names; the DUT instance is XDUT, so an
+internal node n is saved/read as 'XDUT.<n>'. User loads are instantiated as
+XL_<pin> (<pin> <pin>_far 0) <loadsubckt>.
+"""
+from __future__ import annotations
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional
+
+from ..event import Event
+from . import psf
+
+SPECTRE = os.environ.get('PEXREDUCE_SPECTRE', '/opt/cadence/SPECTRE201/bin/spectre')
+_ENV = os.environ.copy()
+_ENV.pop('LD_PRELOAD', None)
+_ENV['LD_LIBRARY_PATH'] = os.pathsep.join(
+    x for x in (os.environ.get('PEXREDUCE_SPECTRE_LIBS', '/opt/cadence/SPECTRE201/tools.lnx86/lib/64bit/Ubuntu'),
+              os.environ.get('LD_LIBRARY_PATH')) if x)
+
+
+def subckt_ports(netlist, name: str) -> List[str]:
+    text = Path(netlist).read_text(errors='replace')
+    m = re.search(r'(?im)^\.subckt\s+' + re.escape(name) + r'\s+(.*?)\n(?!\+)', text, re.S)
+    if not m:
+        raise ValueError(f'subckt {name} not found in {netlist}')
+    return re.sub(r'\n\+', ' ', m.group(1)).split()
+
+
+def _esc(n: str) -> str:
+    return re.sub(r'([/:\[\]<>@#])', r'\\\1', n)
+
+
+def _pwl(event: Event, steps, tail=None) -> str:
+    """piecewise-constant logic steps [(t, logic)] -> pwl with edges of width tr centred on each t."""
+    steps = sorted((float(t), event.level(v)) for t, v in steps)
+    v = steps[0][1]
+    pts = [(0.0, v)]
+    for t, lv in steps[1:]:
+        if lv != v:
+            pts += [(t - event.tr / 2, v), (t + event.tr / 2, lv)]
+            v = lv
+    if tail:
+        t, lv = tail
+        if lv != v:
+            pts += [(t - event.tr / 2, v), (t + event.tr / 2, lv)]
+    return ' '.join(f'{t:.6g} {x}' for t, x in pts)
+
+
+def deck(netlist, event: Event, workdir, saves: Iterable[str] = (), save_all: bool = False,
+         stop: Optional[float] = None, init_nodes: Optional[List] = None) -> Path:
+    """init_nodes: [(hierarchical node inside XDUT, volts)] written as nodeset or ic (event.init['mode'])."""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    ports = subckt_ports(netlist, event.subckt)
+    upper = {p.upper(): p for p in ports}
+    lines = ['simulator lang=spice', *(f'.include "{i}"' for i in event.includes),
+             f'.include "{Path(netlist).resolve()}"']
+    if event.loads_file:
+        lines.append(f'.include "{event.loads_file}"')
+    lines += ['simulator lang=spectre', 'global 0',
+              f'simulatorOptions options temp={event.temp} tnom={event.temp} reltol=1e-4 '
+              f'vabstol=1e-6 iabstol=1e-12']
+    for s, v in event.supplies.items():
+        lines.append(f'V_{s} ({upper.get(s.upper(), s)} 0) vsource dc={v}')
+    lo, hi = event.vss, event.vdd
+    pre = {k.upper(): v for k, v in (event.preamble or {}).items()}
+    for pin, val in event.static.items():
+        p = upper.get(pin.upper())
+        if p is None:
+            raise ValueError(f'static pin {pin} not a port of {event.subckt}')
+        if pin.upper() in pre:                              # conditioning pin: steps, then its static value
+            lines.append(f'V_{p} ({p} 0) vsource type=pwl wave=[{_pwl(event, pre[pin.upper()])}]')
+        else:
+            lines.append(f'V_{p} ({p} 0) vsource dc={hi if val >= 0.5 else lo}')
+    for pin in pre:
+        if upper.get(pin) is None:
+            raise ValueError(f'preamble pin {pin} not a port of {event.subckt}')
+    tp = upper[event.trigger_pin.upper()]
+    v0, v1 = (lo, hi) if event.rising else (hi, lo)
+    t0 = event.t_trig - event.tr / 2
+    if tp.upper() in pre:                                   # pre-edges on the trigger pin, then the trigger
+        lines.append(f'V_{tp} ({tp} 0) vsource type=pwl wave=[{_pwl(event, pre[tp.upper()], (event.t_trig, 1 if event.rising else 0))}]')
+    else:
+        lines.append(f'V_{tp} ({tp} 0) vsource type=pwl wave=[0 {v0} {t0:.6g} {v0} {t0 + event.tr:.6g} {v1}]')
+    lines.append(f'XDUT ({" ".join(ports)}) {event.subckt}')
+    for p in ports:
+        sub = event.load_for(p)
+        if sub:
+            lines.append(f'XL_{p} ({p} {p}_far 0) {sub}')
+    if init_nodes:
+        stmt = 'ic' if (event.init or {}).get('mode', 'nodeset') == 'ic' else 'nodeset'
+        items = [f'XDUT.{_esc(n)}={v:.6g}' for n, v in init_nodes]
+        for i in range(0, len(items), 50):
+            lines.append(f'{stmt} ' + ' '.join(items[i:i + 50]))
+    stop = stop or (event.t_trig + event.window)
+    lines.append(f'tran tran stop={stop:.6g} maxstep={event.maxstep} errpreset={event.errpreset}')
+    if save_all:
+        lines.append('saveOpts options save=allpub')
+    else:
+        lines.append('save ' + ' '.join(_esc(s) for s in saves))
+    p = workdir / 'tb.scs'
+    p.write_text('\n'.join(lines) + '\n')
+    return p
+
+
+REUSE = False     # set by the runner: skip a simulation whose deck and inputs are unchanged
+
+
+def _key(workdir: Path) -> str:
+    import hashlib
+    tb = (workdir / 'tb.scs').read_text()
+    h = hashlib.sha256(tb.encode())
+    for inc in re.findall(r'\.include\s+"([^"]+)"', tb):
+        p = Path(inc)
+        if p.exists():
+            st = p.stat()
+            h.update(f'{inc}:{st.st_size}:{st.st_mtime_ns}'.encode())
+    return h.hexdigest()
+
+
+def run(workdir) -> None:
+    workdir = Path(workdir)
+    key = _key(workdir)
+    kf, raw = workdir / '.cache_key', workdir / 'raw/tran.tran.tran'
+    if REUSE and kf.exists() and raw.exists() and kf.read_text() == key:
+        return
+    r = subprocess.run([SPECTRE, 'tb.scs', '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
+                       cwd=workdir, env=_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        raise RuntimeError(f'spectre failed in {workdir}, see spectre.log')
+    kf.write_text(key)
+
+
+def waveforms(workdir) -> Dict[str, List[float]]:
+    return psf.read_tran(Path(workdir) / 'raw/tran.tran.tran')

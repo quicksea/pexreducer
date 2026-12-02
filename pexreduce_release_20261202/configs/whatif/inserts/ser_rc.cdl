@@ -1,0 +1,6 @@
+* CDL form: series 300 ohm with a 0.1 fF tap cap at the middle
+.SUBCKT ser_rc a b
+R1 a m 150 $[rm1]
+R2 m b 150 $[rm1]
+C1 m 0 0.1f $[cap]
+.ENDS

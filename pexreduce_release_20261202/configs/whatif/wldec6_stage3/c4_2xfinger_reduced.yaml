@@ -1,0 +1,7 @@
+# wldec6 stage-3 case 4: stage 3 MOSFETs (driver cell XRB1) with 2x fingers, reduced level (NF x2 on every device line;
+# the extracted parasitics around the transistor stay as drawn)
+mode: reduced
+scope: {stage: 3}
+devices:
+  - {set: {NF: "*2"}}
+sim: true

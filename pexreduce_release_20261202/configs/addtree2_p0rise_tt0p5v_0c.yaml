@@ -1,0 +1,38 @@
+# 2-bit adder tree demo: Z[3:0] = (P+Q) + (R+S), ripple-carry (XOR2xp5 x2 + MAJx2 per full adder), TT 0.5 V 0 C
+# Event: P0 rises with P1=0, Q=11, R=10, S=10:  X = P+Q: 3 -> 4 (carry ripple), Y = R+S = 4 (static),
+#        Z = X+Y: 7 -> 8 = 0111 -> 1000, so all four Z outputs toggle (Z0..Z2 fall, Z3 rises).
+name: addtree2_p0rise_tt0p5v_0c
+input:
+  netlist: ../inputs/addtree2/ADDTREE2_xact3d.dspf
+  format: xact-dspf
+  top: ADDTREE2
+  cdl: ../inputs/addtree2/ADDTREE2.cdl
+  pdk_profile: profiles/asap7_xact.yaml
+simulator:
+  backend: spectre
+  includes: [../models/7nm_TT.pm]
+  temp: 0
+  tran: {maxstep: 2p, errpreset: conservative}
+  jobs: 4
+supplies: {VDD: 0.5, VSS: 0}
+trigger: {pin: P0, edge: rise, t: 1n, tr: 20p}
+window: 2n
+static: {P1: 0, "Q[1:0]": "11", "R[1:0]": "10", "S[1:0]": "10"}
+events:
+  - {name: X3to4_Z7to8}
+loads:
+  file: ../inputs/loads_wlpi.sp       # WLPI 5f - 900 ohm - 5f
+  map: {"Z*": WLPI}
+outputs: auto
+reduce: {lossless: true, tol: 0.3, r_floor: 0,
+         coupling: {explicit_between_toggling: true, cross_instance_ground_below: 10a}, loads: keep_gates}
+discovery: {toggle: 0.5, settle: 0.1, settle_window: 200p, reuse: true}
+verify:
+  enable: true
+  metrics:
+    - {type: delay, from: trigger, to: output, at: [pin, far], th: 0.5}
+    - {type: slew,  at: pin, lo: 0.1, hi: 0.9}
+  target: 0.05
+  fail_exit_code: 1
+emit: {readable: true, flat: false, polygon: true, schematic: {enable: true, level: transistor, prelayout: true}, canvas: {enable: false}}
+output_dir: ../runs/{name}

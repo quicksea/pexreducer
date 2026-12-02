@@ -1,0 +1,7 @@
+# wldec6 stage-3 case 6: parallel pi ladder between A and B, polygon level
+#   A = RDEC_CLK1:247, B = RDEC_CLK1:249 ; pi: 240 ohm (0.8 x 300), 2.5 fF at each end
+mode: polygon
+scope: {stage: 3}
+insert:
+  - {file: pi_240_2p5f.sp, between: ["RDEC_CLK1:247", "RDEC_CLK1:249"]}
+sim: true

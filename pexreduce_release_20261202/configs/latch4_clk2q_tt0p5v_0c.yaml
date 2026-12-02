@@ -1,0 +1,43 @@
+# latch clk->Q (DLLx1, transparent while CLK low), state set by a PREAMBLE, TT 0.5 V 0 C
+# CLK low from 0 (transparent, Q follows D=0101), CLK rises at 0.5 ns (latch holds 0101), D -> 1010 at 1.0 ns
+# (held, no change), CLK FALLS at 2 ns (measured): the latch opens and Q -> 1010, all four OUT (= not Q) flip.
+name: latch4_clk2q_tt0p5v_0c
+input:
+  netlist: ../inputs/latchchain4/LATCHCHAIN4_xact3d.dspf
+  format: xact-dspf
+  top: LATCHCHAIN4
+  cdl: ../inputs/latchchain4/LATCHCHAIN4.cdl
+  pdk_profile: profiles/asap7_xact.yaml
+simulator:
+  backend: spectre
+  includes: [../models/7nm_TT.pm]
+  temp: 0
+  tran: {maxstep: 2p, errpreset: conservative}
+  jobs: 4
+supplies: {VDD: 0.5, VSS: 0}
+trigger: {pin: CLK, edge: fall, t: 2n, tr: 20p}
+window: 2n
+preamble:                          # [time, logic] steps; static value = last step
+  CLK: [[0, 0], [0.5n, 1]]                   # transparent, then hold (must end high before a falling trigger)
+  D0:  [[0, 1], [1.0n, 0]]                    # D[3:0]: 0101 -> 1010 while the latch holds
+  D1:  [[0, 0], [1.0n, 1]]
+  D2:  [[0, 1], [1.0n, 0]]
+  D3:  [[0, 0], [1.0n, 1]]
+events:
+  - {name: CLKfall_Q0101to1010}
+loads:
+  file: ../inputs/loads_wlpi.sp       # WLPI 5f - 900 ohm - 5f
+  map: {"OUT*": WLPI}
+outputs: auto
+reduce: {lossless: true, tol: 0.3, r_floor: 0,
+         coupling: {explicit_between_toggling: true, cross_instance_ground_below: 10a}, loads: keep_gates}
+discovery: {toggle: 0.5, settle: 0.1, settle_window: 200p, reuse: true}
+verify:
+  enable: true
+  metrics:
+    - {type: delay, from: trigger, to: output, at: [pin, far], th: 0.5}
+    - {type: slew,  at: pin, lo: 0.1, hi: 0.9}
+  target: 0.05
+  fail_exit_code: 1
+emit: {readable: true, flat: false, polygon: true, schematic: {enable: true, level: transistor, prelayout: true}, canvas: {enable: false}}
+output_dir: ../runs/{name}

@@ -1,0 +1,7 @@
+# addtree2 Z1 case 4: one bad via on the Z1 critical path: 500 ohm in series with V1 shape R_WS1_V1_0 (driver side of
+# WS1, stage 12), at its end 2; polygon level
+mode: polygon
+scope: {stage: 12}
+insert:
+  - {file: ser_r.sp, subckt: ser500, series: {element: R_WS1_V1_0, end: 2}}
+sim: true

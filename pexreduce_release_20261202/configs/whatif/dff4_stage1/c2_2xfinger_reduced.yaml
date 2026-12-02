@@ -1,0 +1,7 @@
+# dff4 stage-1 case 2: stage 1 (CK, driver cell XCB) MOSFETs with 2x fingers, reduced level
+# NF x2 on every XCB device line; the extracted parasitics around the transistors stay as drawn
+mode: reduced
+scope: {stage: 1}
+devices:
+  - {set: {NF: "*2"}}
+sim: true

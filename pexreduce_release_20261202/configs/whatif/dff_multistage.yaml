@@ -1,0 +1,11 @@
+# several stages, per-rule scopes, R/C + MOSFET changes together
+mode: reduced
+scope: {stages: [3, 7]}                         # QN1 (after XFF1) and OUT1 (after XOB1)
+scale:
+  - {layers: {M1.R: 0.8}}                       # both stages
+  - {scope: {stage: 7}, layers: {M2.C: 1.2}}    # only OUT1
+devices:
+  - {scope: {inst: XOB1}, type: pmos, set: {IDS0MULT: 0.9}}
+  - {scope: {stage: 3}, match: "MM*", output_only: true, set: {DELVTRAND: "+0.02"}}
+sim: true
+each: true

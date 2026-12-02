@@ -1,0 +1,7 @@
+# dff4 stage-1 case 3: stage 1 (CK, driver cell XCB) MOSFETs Vt -30 mV, polygon level
+# DELVTRAND > 0 lowers |Vt| in this model (Spectre check), so -30 mV = +0.03
+mode: polygon
+scope: {stage: 1}
+devices:
+  - {set: {DELVTRAND: "+0.03"}}
+sim: true

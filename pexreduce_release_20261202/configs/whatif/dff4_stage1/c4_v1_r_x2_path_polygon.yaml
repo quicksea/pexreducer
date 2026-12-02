@@ -1,0 +1,6 @@
+# dff4 stage-1 case 4: V1 via resistance +100 % (x2) on every path net, polygon level
+mode: polygon
+scope: {path: true}
+scale:
+  - {layers: {V1.R: 2.0}}
+sim: true

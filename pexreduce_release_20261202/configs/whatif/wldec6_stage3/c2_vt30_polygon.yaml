@@ -1,0 +1,7 @@
+# wldec6 stage-3 case 2: stage 3 MOSFETs (driver cell XRB1, all devices) Vt -30 mV, polygon level
+# DELVTRAND > 0 lowers |Vt| in this model (Spectre check), so -30 mV = +0.03
+mode: polygon
+scope: {stage: 3}
+devices:
+  - {set: {DELVTRAND: "+0.03"}}
+sim: true

@@ -1,0 +1,6 @@
+# addtree2 Z1 case 3: upsize the shared driver XUMJ0 (stage 1, UC1 feeds carry XUMJ1 and sum XUXB1): NF x2, reduced level
+mode: reduced
+scope: {stage: 1}
+devices:
+  - {set: {NF: "*2"}}
+sim: true

@@ -1,0 +1,10 @@
+# whatif example, polygon level: DFF stage 3 (QN1: XFF1.QN -> XOB1.A)
+# run: python3 -m pexreduce whatif configs/dff4_clk2q_preamble_tt0p5v_0c.yaml --changes configs/whatif/dff_qn1_polygon.yaml
+mode: polygon
+scope: {stage: 3}
+scale:
+  - {layers: {M3.R: 0.5, V1.R: 0.5, V2.R: 0.5}}        # wider M3 + doubled vias, every shape of the net
+  - {elements: [R_QN1_Gate_1_0], layers: {Gate_1.R: 0.5}}   # only the receiver's gate-poly finger
+set:
+  Cg_112: "*0.5"                                      # driver-side diffusion node cap
+sim: true
