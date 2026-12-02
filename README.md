@@ -26,6 +26,8 @@ reports. Deterministic Python; no LLM in the flow.
 
   Open it in a browser; arrow keys to page, `P` to print to PDF.
 - `docs/HANDOFF.md`: for the next developer or LLM session: rules, layout, regression numbers, gotchas, open work.
+- `docs/EVENT_AND_COUPLING.md`: how an event is treated: trigger, which outputs count (rise / fall / glitch), static
+  and preamble pins, path / load / removed stages, and what happens to each coupling cap.
 - `docs/OFFLINE_LLM_GUIDE.md`: using a local / offline LLM to write configs and what-if change files, or to port
   the tool to HSPICE / NanoSpice and StarRC / Glory. The tool works best when the DSPF prints the layer
   (name or number) and the coordinates of every R and C.
@@ -35,9 +37,19 @@ reports. Deterministic Python; no LLM in the flow.
 - `spectre` on PATH for simulation. Without it, `run --no-verify` writes the netlists only.
 - Optional: Node.js + Analog Canvas (`emit.canvas.enable`). Off by default; SVG/HTML schematics are always written.
 
-## Quick demo (start here)
+## Tutorial (start here)
+Open **`pexreduce_quickdemo_tutorial.html`** in a browser. It walks through the three demo studies:
+- what each step runs and what it means;
+- what to look at, and what gets changed;
+- whether the physics makes sense, checked by code from the measured change;
+- charts, tables and the tool's own drawings.
+
+Study 1 (the word-line decoder) goes step by step; the flip-flop and adder studies are compact. The page in this
+folder was built from a full demo run. `./quickdemo.sh` rebuilds it from your own run (its last step).
+
+## Quick demo
 ```bash
-./quickdemo.sh            # 21 steps on three examples, ~4.5 min, then checks every result
+./quickdemo.sh            # 21 steps on three examples, ~3 min, then checks every result
 ./quickdemo.sh --step     # same, but explains each step and waits for Enter before running it
 ```
 Each step is one plain `python3 -m pexreduce ...` command, with a comment on what it does and what to look at.
@@ -90,7 +102,8 @@ Each explain / what-if call also writes an HTML page; the list is in `runs/<name
 ## Contents
 ```
 pexreduce/      the package           configs/    run configs, profiles/, whatif/
-quickdemo.sh    step-by-step demo; quickdemo_check.py + quickdemo_expected.yaml check its results
+quickdemo.sh    step-by-step demo; quickdemo_check.py + quickdemo_expected.yaml check its results;
+                quickdemo_tutorial.py -> pexreduce_quickdemo_tutorial.html (the tutorial page)
 inputs/         DSPF + CDL examples   models/     ASAP7 7nm_TT.pm (BSD 3-Clause, ASAP7 PDK)
 docs/           deck + handoff        runs/       created by the tool (git-ignored)
 ```

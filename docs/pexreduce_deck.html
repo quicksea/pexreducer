@@ -102,7 +102,7 @@ nav{position:fixed;bottom:10px;left:12px;color:#ccc;font-size:13px}
 </div>
 <div class="cols">
 <div class="box"><b>explain</b> (0.2–0.5 s, from saved state): per stage / inst / net / element: layer Pareto, original DSPF lines, chain drawing with node names, overview highlight.</div>
-<div class="box"><b>whatif</b> (10–14 s with <code>--sim</code>): R/C layer scale, element set, MOSFET params, R/C subckt insert (parallel / series) at reduced or polygon level; base vs changed sim; per-stage split.</div>
+<div class="box"><b>whatif</b> (5–8 s with <code>--sim</code>): R/C layer scale, element set, MOSFET params, R/C subckt insert (parallel / series) at reduced or polygon level; base vs changed sim; per-stage split.</div>
 </div>
 <div class="foot">3</div>
 </section>
@@ -396,7 +396,7 @@ worst = max<sub>k</sub> |err<sub>k</sub>| ≤ target (5 %) ⇒ PASS</div>
 <tr><td>tol 0.3</td><td>42</td><td>124</td><td>109</td><td>0.537 %</td></tr>
 <tr><td>latch ×4</td><td>pc / poly / 0.3</td><td>1071 / 664 / 30</td><td>767 / 472 / 73</td><td>1018 / 1279 / 100</td><td>0.217 / 0.216 / 0.462 %</td></tr>
 </table>
-<p class="mute">Run time: 15–46 s per example (Spectre dominated). explain 0.2–0.5 s; whatif --sim 10–14 s.</p>
+<p class="mute">Run time: 15–46 s per example (Spectre dominated). explain 0.2–0.5 s; whatif --sim 5–8 s (simulations in parallel, base cached).</p>
 </div>
 </div>
 <div class="foot">13</div>
@@ -420,6 +420,9 @@ python3 -m pexreduce explain configs/my.yaml --stage 3 --mode polygon</pre>
 python3 -m pexreduce whatif configs/my.yaml --stage 3 --dev NF=*2 --sim
 python3 -m pexreduce whatif configs/my.yaml --changes my_change.yaml</pre>
 <p>Every call writes an HTML page: <code>runs/&lt;name&gt;/report/explain/index.html</code>.</p>
+<div class="box" style="margin-top:10px"><b>New user? Start with the tutorial.</b> <code>pexreduce_quickdemo_tutorial.html</code>
+(release root) walks through the three demo studies. For each step it shows what it runs and means, what to look at,
+what gets changed, and a physics check. <code>./quickdemo.sh --step</code> runs the same steps yourself and rebuilds the page.</div>
 </div>
 <div>
 <h3>Minimal config</h3>

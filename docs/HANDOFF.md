@@ -63,8 +63,11 @@ Full CLI and config reference: deck slides 15-17; the `whatif.py` docstring is t
 When working in a separate try-out folder, log every command with its wall-clock time and note hand edits
 (the user's practice: a `cmd.log` per folder).
 
-**Self-check after any code change:** `./quickdemo.sh` (21 steps, ~4.5 min). Its last step, `quickdemo_check.py`, compares 27
+**Self-check after any code change:** `./quickdemo.sh` (21 steps, ~3 min). Its last step, `quickdemo_check.py`, compares 27
 results with `quickdemo_expected.yaml`; exit 0 = all match.
+Its step 23, `quickdemo_tutorial.py`, rebuilds `pexreduce_quickdemo_tutorial.html`. That is the teaching page: numbers and
+drawings are read from `runs/`; the teaching text and the expected physics direction of each what-if are in its
+`STUDIES` list. If you add or change a demo step, update `STUDIES` and `quickdemo_expected.yaml` together.
 
 ## 5. Architecture in one paragraph
 
@@ -83,6 +86,11 @@ results with `quickdemo_expected.yaml`; exit 0 = all match.
 
 `explain` / `whatif` load the saved state (0.2–0.5 s) instead of rebuilding (~20 s on WLDEC6, mostly reloading the
 discovery waveforms; the DSPF parse itself is 0.3 s).
+
+Each run report also has a **path waterfall** and **neighbour panels** (`emit/waves.py`, from the full-DSPF
+simulation; drawing only, no effect on netlists or results).
+Event semantics (outputs, rise / fall / glitch, static and preamble pins, coupling-cap treatment and its limits):
+`docs/EVENT_AND_COUPLING.md`.
 
 ## 6. Regression you must keep
 
@@ -120,6 +128,10 @@ Known what-if reference points:
   the delay change. State exactly what an insert file contains.
 - **What-if output folders** are `<time>_<mode>_<net>`, one per call. Do not reuse names: an earlier version
   overwrote drawings.
+- **What-if simulations** run in parallel (`simulator.jobs`, default 4). The unchanged base of each level is written
+  and simulated once in `<event>/whatif/_base_<level>/`; Spectre's own cache key (deck + included files' size and
+  modification time) skips it on later calls. The base netlist is rewritten only when its content changes. Each
+  call folder still gets its own copy of `base.sp`.
 - **The state cache** key covers the inputs (size + mtime), the config and the source of the modules that build the
   state, but not `whatif.py` / `explain.py`, which do not affect the state. If in doubt, delete
   `runs/<name>/<event>/state/`.

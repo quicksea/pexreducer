@@ -428,17 +428,40 @@ def _init_nodes(ctx, nodes_by_net: Dict[str, str]):
     return [(nodes_by_net[n], ctx.ev.level(v)) for n, v in nets.items() if n in nodes_by_net]
 
 
-def _simulate(ctx, pairs, wd: Path):
-    """pairs: [(tag, netlist path, init nodes)] -> {tag: metrics}"""
+def _simulate(ctx, pairs, wd: Path, simdirs=None):
+    """pairs: [(tag, netlist path, init nodes)] -> {tag: metrics}. The simulations run in parallel
+    (simulator.jobs, as in `run`); simdirs[tag] overrides the run folder (shared, cached base)."""
+    from concurrent.futures import ThreadPoolExecutor
     from . import run as R
     saves = [ctx.ev.trigger_pin] + [x for o in ctx.sel.outputs for x in (o, o + '_far')]
+    simdirs = simdirs or {}
+
+    def one(p):
+        tag, nl, ini = p
+        return tag, R._sim(nl, ctx.ev, simdirs.get(tag, wd / tag), saves, ini)
+
+    jobs = max(1, min(int(ctx.cfg['simulator'].get('jobs', 4)), len(pairs)))
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        done = dict(ex.map(one, pairs))
     out = {}
-    for tag, nl, ini in pairs:
-        wf, bad = R._sim(nl, ctx.ev, wd / tag, saves, ini)
+    for tag, _, _ in pairs:                                # report in the given order
+        wf, bad = done[tag]
         if bad:
             print(f'  WARNING: init state not held in {tag}: {bad[:2]}')
         out[tag] = R.measure(wf, ctx.ev, ctx.sel.outputs, ctx.cfg['verify']['metrics'])
     return out
+
+
+def _write_if_changed(write, path: Path):
+    """write(tmp) -> netlist; keep the existing file (and its time stamp) when the content is the same, so the
+    simulator cache (key: deck + include files' size and time) recognises an unchanged base"""
+    tmp = path.with_name(path.name + '.new')
+    write(tmp)
+    if path.exists() and path.read_bytes() == tmp.read_bytes():
+        tmp.unlink()
+    else:
+        tmp.replace(path)
+    return path
 
 
 # ------------------------------------------------------------------ main
@@ -690,31 +713,47 @@ class _Level:
             (o, w, tuple(ctx.orig_c[o].layers) if o in ctx.orig_c else ('?',)) for o, w in pg.prov.get(n, [])]
 
     def simulate(self, variants, wd: Path):
+        """the unchanged base is written and simulated in one shared folder per level
+        (<event>/whatif/_base_<level>/): identical netlist -> the simulator cache skips the run on later calls"""
+        import shutil
         ctx = self.ctx
-        pairs = []
+        pairs, simdirs = [], {}
+        level = 'polygon' if self.mode == 'polygon' else f'tol{ctx.tol}'
+        shared = wd.parent / f'_base_{level}'
         for tag, new, dev_new, ins in variants:
-            ck = copy.deepcopy(self.ckt) if (new or dev_new or ins) else self.ckt
-            if new or dev_new or ins:
+            changed = bool(new or dev_new or ins)
+            ck = copy.deepcopy(self.ckt) if changed else self.ckt
+            if changed:
                 for e in list(ck.res) + list(ck.caps):
                     e.value = new.get(e.name, e.value)
                 _with_devices(ck, dev_new)
                 if ins:
                     from . import insert as INS
                     INS.apply(ck, ins, ctx.cinfo, self.base_dir)
+            path = wd / f'{tag}.sp'
+            if not changed:
+                shared.mkdir(parents=True, exist_ok=True)
+                path = shared / 'base.sp'
+                simdirs[tag] = shared / 'sim'
             if self.mode == 'polygon':
                 from .emit import spice
                 nodes_by_net = {}
                 for n, nd in ck.nodes.items():
                     nodes_by_net.setdefault(nd.net, n)
-                nl = spice.write(ck, wd / f'{tag}.sp', title=f'{ctx.ev.name} polygon level, {tag}')
+                title = f'{ctx.ev.name} polygon level, {tag}'
+                nl = _write_if_changed(lambda p: spice.write(ck, p, title=title), path) if not changed \
+                    else spice.write(ck, path, title=title)
                 pairs.append((tag, nl, _init_nodes(ctx, nodes_by_net)))
             else:
                 from .emit import readable
                 nmap: dict = {}
-                nl = readable.write(ck, wd / f'{tag}.sp', sel=ctx.sel, event=ctx.ev, toggling=ctx.tog, cdl=ctx.cinfo,
-                                    node_map=nmap)
+                w = lambda p: readable.write(ck, p, sel=ctx.sel, event=ctx.ev, toggling=ctx.tog, cdl=ctx.cinfo,
+                                             node_map=nmap)
+                nl = _write_if_changed(w, path) if not changed else w(path)
                 pairs.append((tag, nl, _init_nodes(ctx, nmap)))
-        return _simulate(ctx, pairs, wd)
+            if not changed:
+                shutil.copyfile(nl, wd / f'{tag}.sp')          # the call folder keeps its own copy of every netlist
+        return _simulate(ctx, pairs, wd, simdirs)
 
 
 # ------------------------------------------------------------------ output

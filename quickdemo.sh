@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ======================================================================================================
-#  pexreduce quick demo: three small studies, step by step (about 5 minutes)
+#  pexreduce quick demo: three small studies, step by step (about 3 minutes)
+#  At the end it writes pexreduce_quickdemo_tutorial.html: the same steps explained, with charts and drawings.
 #
 #  How to use this file
 #    ./quickdemo.sh            run every step
@@ -47,7 +48,7 @@ step "3. Explain stage 3 at the polygon level." \
      "   Those node names are what you use to insert an extra RC path (step 8)."
 python3 -m pexreduce explain configs/wldec6_a41_tt0p5v_0c.yaml --stage 3 --mode polygon
 
-step "4. What if every XRB1 transistor had a 30 mV lower Vt? (polygon level, about 12 s)" \
+step "4. What if every XRB1 transistor had a 30 mV lower Vt? (polygon level, about 7 s)" \
      "   Change file: configs/whatif/wldec6_stage3/c2_vt30_polygon.yaml. Expected: WL41 delay -5.00 %."
 python3 -m pexreduce whatif configs/wldec6_a41_tt0p5v_0c.yaml --changes configs/whatif/wldec6_stage3/c2_vt30_polygon.yaml
 
@@ -101,7 +102,7 @@ step "17. Explain stage 12, polygon level (28 shapes)."
 python3 -m pexreduce explain configs/addtree2_p0rise_tt0p5v_0c.yaml --stage 12 --mode polygon
 
 step "18. Which stage's drive matters most for Z1? 10 % weaker transistors in each Z1 stage, one at a time" \
-     "    and all together (7 simulations, about 40 s). Expected: about +2 % each, Z1 +10.75 % together."
+     "    and all together (7 simulations, 4 at a time, about 20 s). Expected: about +2 % each, Z1 +10.75 % together."
 python3 -m pexreduce whatif configs/addtree2_p0rise_tt0p5v_0c.yaml --changes configs/whatif/addtree2_z1/c1_drive_split_z1path_reduced.yaml
 
 step "19. What if WS1's M3 had 30 % less R? (polygon). Expected: Z1 -0.01 % (the wire is not the problem)."
@@ -118,7 +119,12 @@ python3 -m pexreduce whatif configs/addtree2_p0rise_tt0p5v_0c.yaml --changes con
 step "22. Check every result against the reference numbers (quickdemo_expected.yaml)."
 python3 quickdemo_check.py
 
+step "23. Build the tutorial page from these results: pexreduce_quickdemo_tutorial.html (open it in a browser)." \
+     "    Every step above, what it means, what to look at, what changed, and whether the physics makes sense."
+python3 quickdemo_tutorial.py
+
 echo
+echo "Tutorial (open in a browser):  pexreduce_quickdemo_tutorial.html"
 echo "Reports (open in a browser):"
 echo "  runs/wldec6_a41_tt0p5v_0c/report/index.html"
 echo "  runs/dff4_clk2q_tt0p5v_0c/report/index.html"

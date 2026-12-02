@@ -272,6 +272,22 @@ def run_report(out: Path, cfg: dict, argv: List[str], events: List[dict], total_
         body.append('<div class="muted">R / Cg (ground C, incl. couplings to static nets grounded by the path cut) / '
                     'Cc (coupling between switching nets) / MOSFET counts; error vs the full DSPF; time = that '
                     'level\'s simulation (full: also the reference). MOSFETs are never reduced.</div>')
+        wv = ev.get('waves') or {}
+        if wv.get('waterfall') and Path(wv['waterfall']).exists():
+            body.append('<h3>Path waveforms (full DSPF)</h3>')
+            if wv.get('moves'):
+                body.append('<p class="fail">Input pins that move after the trigger: ' + _e(', '.join(
+                    f'{p} at {tm * 1e9:.3f} ns' for p, tm in wv['moves'])) + ' (red dashed lines in the chart).</p>')
+            body.append(f'<p><img src="{_e(rel(wv["waterfall"], d))}" style="max-width:100%"></p>')
+            if wv.get('neighbours') and Path(wv['neighbours']).exists():
+                body.append(f'<p><img src="{_e(rel(wv["neighbours"], d))}" style="max-width:100%"></p>')
+            if wv.get('rows'):
+                body.append(table_html(['path net (victim)', 'coupled net that moves', 'Cc', 'share of victim C',
+                                        'treatment in the cut', 'ΔV aggressor / victim over the edge',
+                                        'Miller k (info)'], wv['rows']))
+            else:
+                body.append('<div class="muted">No coupled net that moves during the event (Cc ≥ 1 % of a path '
+                            'net\'s C).</div>')
         if ev.get('steps'):
             body.append('<h3>Step times</h3>' + table_html(['step', 'time'], [[s, f'{t:.1f} s'] for s, t in ev['steps']]))
         body.append('<h2>3. Schematics</h2><ul>')

@@ -123,6 +123,15 @@ def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
                 if steps[-1][0] >= spice_value(str(tr.get('t', '1n'))):
                     raise ValueError(f'preamble of trigger pin {pin} must end before the trigger time')
                 continue
+            t_trig = spice_value(str(tr.get('t', '1n')))
+            t_ok = t_trig - spice_value(str(dis['settle_window']))
+            late = [s for s, _ in steps[1:] if s > t_ok + 1e-15]
+            if late:                                     # one moving input per event: preconditions finish early
+                raise ValueError(
+                    f"event {e['name']}: preamble pin {pin} steps at {late[0] * 1e9:.3f} ns; the trigger {tr['pin']} "
+                    f"is at {t_trig * 1e9:.3f} ns. Inputs other than the trigger must be preconditioned: every step "
+                    f"at or before t_trig - discovery.settle_window = {t_ok * 1e9:.3f} ns. A pin that moves together "
+                    f"with or after the trigger is not supported (see docs/EVENT_AND_COUPLING.md).")
             key = next((k for k in static if k.upper() == pin.upper()), None)
             if key is None:
                 static[pin] = last                       # conditioning pin settles to its last level

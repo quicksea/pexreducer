@@ -192,6 +192,12 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
                 log(f'   state not saved ({e}); explain / whatif will rebuild it')
             step(f'reduce tol {tol} + write')
         # ---- verification (full reference + every tol, in parallel)
+        picked = None
+        try:                                           # path waterfall / neighbour charts: nodes to save in the full sim
+            from .emit import waves
+            picked = waves.pick(ckt, sel, states, ev, set(raw_cut.nets))
+        except Exception as e:
+            log(f'   waveform charts skipped ({e})')
         if vcfg['enable']:
             saves = [ev.trigger_pin] + [x for o in sel.outputs for x in (o, o + '_far')]
             full_init = [(INIT.dspf_node(ckt, n), ev.level(v)) for n, v in init_nets.items()]
@@ -200,10 +206,14 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
                 tasks[tol] = (files.get('readable') or files['flat'],
                               wd / (tol if tol in ('polygon', 'pathcut') else f'tol{tol}') / 'sim', red_init)
             with ThreadPoolExecutor(max_workers=jobs) as ex:
-                futs = {k: ex.submit(_sim_timed, nl, ev, d, saves, ini) for k, (nl, d, ini) in tasks.items()}
+                extra = [s for s in waves.saves(picked, ckt.ports) if s not in saves] if picked else []
+                futs = {k: ex.submit(_sim_timed, nl, ev, d, saves + (extra if k == 'full' else []), ini)
+                        for k, (nl, d, ini) in tasks.items()}
                 res, bad, simt = {}, {}, {}
                 for k, f in futs.items():
                     wf, bad[k], simt[k] = f.result()
+                    if k == 'full':
+                        wf_full = wf
                     res[k] = measure(wf, ev, sel.outputs, vcfg['metrics'])
                     if bad[k]:
                         log(f'   init check FAILED in {k}: {bad[k][:3]}')
@@ -256,6 +266,12 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
             if reduced and row['schematic'] and not REV.get('schematic'):
                 REV['schematic'] = row['schematic']
                 REV['stages'] = _stage_table(red, sel, ev, cinfo, tog)
+        if picked and vcfg['enable']:
+            try:
+                REV['waves'] = _waves(wf_full, picked, ev, ckt, REV.get('stages') or [], wd)
+                step('waveform charts')
+            except Exception as e:
+                log(f'   waveform charts skipped ({e})')
         sch = cfg['emit'].get('schematic') or {}
         if sch.get('enable') and sch.get('prelayout') and cfg['input'].get('cdl'):
             try:
@@ -286,6 +302,32 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
 def polygon_for_state(raw_cut):
     from .reduce import polygon
     return polygon.build(raw_cut)
+
+
+def _waves(wf, picked, ev, ckt, stages, wd) -> dict:
+    """write waves/waterfall.svg and waves/neighbours.svg (full DSPF) -> paths + neighbour table rows"""
+    from .emit import waves
+    d = wd / 'waves'
+    d.mkdir(parents=True, exist_ok=True)
+    stage_of = {str(s['net']).upper(): f"stage {s['stage']}" for s in stages}
+    trig = ev.trigger_pin.upper()
+    moves = [(pin, tm) for pin, steps in (ev.preamble or {}).items() if pin.upper() != trig
+             for (tm, _), (_, prev) in zip(steps[1:], steps) if tm >= ev.t_trig - ev.tr and _ != prev]
+    out = {'moves': [(p, tm) for p, tm in moves]}
+    outs = [n for n in picked['chain'] if n in ckt.ports and n.upper() != trig]
+    wfile = d / 'waterfall.svg'
+    wfile.write_text(waves.waterfall(wf, picked, ev, ckt.ports, stage_of, moves,
+                                     f'{ev.name}: path waterfall, {ev.trigger_pin} {"rise" if ev.rising else "fall"} '
+                                     f'-> {len(outs)} output{"s" if len(outs) > 1 else ""} ({", ".join(outs[:4])}'
+                                     f'{" …" if len(outs) > 4 else ""})', outputs=outs))
+    out['waterfall'] = str(wfile)
+    svg, rows = waves.neighbours(wf, picked, ev, ckt.ports, f'{ev.name}: path nets and the coupled nets that move')
+    if svg:
+        nfile = d / 'neighbours.svg'
+        nfile.write_text(svg)
+        out['neighbours'] = str(nfile)
+    out['rows'] = rows
+    return out
 
 
 def _stage_table(red, sel, ev, cinfo, tog) -> List[dict]:
