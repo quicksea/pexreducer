@@ -33,11 +33,17 @@ reduce: {lossless: true, tol: 0.3, r_floor: 0,
          coupling: {explicit_between_toggling: true, cross_instance_ground_below: 10a}, loads: keep_gates}
 discovery: {toggle: 0.5, settle: 0.1, settle_window: 200p, reuse: true}
 verify:
-  enable: true
   metrics:
     - {type: delay, from: trigger, to: output, at: [pin, far], th: 0.5}
     - {type: slew,  at: pin, lo: 0.1, hi: 0.9}
   target: 0.05
   fail_exit_code: 1
-emit: {readable: true, flat: false, polygon: true, schematic: {enable: true, level: transistor, prelayout: true}, canvas: {enable: false}}
+emit: {readable: true, flat: false, schematic: {enable: true, level: transistor, prelayout: true}, canvas: {enable: false}}
 output_dir: ../runs/{name}
+levels:                            # write the netlist / simulate it and compare with the full DSPF (GUI: level grid)
+  dspf:     {sim: true}
+  pathcut:  {netlist: true, sim: true}
+  polygon:  {netlist: true, sim: true}
+  reduced:  {sim: true}
+  pi:       {netlist: true, sim: true}
+  cdl:      {sim: true}

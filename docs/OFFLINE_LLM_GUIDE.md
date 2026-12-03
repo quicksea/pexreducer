@@ -3,9 +3,16 @@
 pexreduce itself never calls an LLM. You may use a local or offline LLM **next to it**, for two jobs:
 
 - **Part A:** writing and changing run configs and what-if change files (everyday use).
-- **Part B:** porting the tool to another simulator (HSPICE, NanoSpice) or extractor (StarRC, Glory, others).
+- **Part B:** porting the tool to another simulator (NanoSpice, HSPICE) or extractor format (Glory, StarRC):
+  see `docs/PORT_HANDOFF.md` (contract, sample files to collect, the self-test ladder).
 
-Give the LLM this file, `docs/HANDOFF.md`, and the files named in the relevant part.
+Give the LLM this file, `docs/CLI_GUIDE.md` (every command and key) and `demo_new_case.sh` (a complete worked example
+that writes a config and change files from zero, checks them and runs them).
+
+**What the environment needs:** Spectre (or a ported simulator) and Python. No extraction tool: pexreduce reads DSPF
+files that are given to it, and the demo DSPF files ship with the release. Where Spectre is installed, the whole demo
+runs as is: `python3 -m pexreduce selftest --sim spectre`, then `./demo_new_case.sh`, then `./quickdemo.sh`
+(27 checks). Spectre's location: `simulator.path` in the run config, or `PEXREDUCE_SPECTRE`, or PATH.
 
 ## Rules for the LLM (paste these into its prompt)
 
@@ -14,19 +21,22 @@ Give the LLM this file, `docs/HANDOFF.md`, and the files named in the relevant p
    - Never hand-edit results.
 2. **Never invent names.**
    - Stage numbers, net, node, element, instance and device names must be copied from the tool's own output.
-   - Where to find them: `explain --list`, `explain --stage K [--mode polygon]`, the schematic pages.
+   - Where to find them: `explain --list`, `explain --stage K [--mode polygon|pi]`, the schematic pages.
    - If a name is not in that output, ask; do not guess.
 3. **Only use the documented keys and parameters.**
-   - Keys: README, `docs/pexreduce_deck.html` slides 15–17, the docstring at the top of `pexreduce/whatif.py`.
-   - MOSFET parameters: `NFIN NF M DELVTRAND IDS0MULT U0MULT` only.
-4. **Let the tool check, then report what the tool printed.**
+   - Keys: `docs/CLI_GUIDE.md`, the docstring at the top of `pexreduce/whatif.py`.
+   - MOSFET parameters: `NFIN NF M DELVTRAND IDS0MULT U0MULT` only (another PDK's names: `device_params` in the PDK
+     profile, not in the change file).
+4. **Let the tool check, then report what the tool printed.** Configs: `python3 -m pexreduce check CONFIG`.
+   Change files: `whatif CONFIG --changes FILE --check`.
    - Run the command and read its output: changed elements, MOSFETs changed, "outside the scope: 0", insert summary.
    - The tool refuses unknown elements, nodes and parameters. An error means the YAML is wrong: fix the YAML, not the
      tool.
-5. **One change file per question.** Name it after the question, e.g. `c5_m4_AB_0p7_polygon.yaml`. Start it with a
-   comment saying what it asks and how the names were found.
-6. **Code changes only in Part B, and only in the files it names.** After any code change, `./quickdemo.sh` must
-   still end with "27 of 27 checks passed".
+5. **One change file per question.** Name it after the question, e.g. `c5_m4_AB_0p7_polygon.yaml`. Start it with
+   comments: `# file: c5_m4_AB_0p7_polygon` (the GUI fills its name box from it), `# question:` what it asks, and
+   `# names:` how the names were found.
+6. **Code changes only for a port (`docs/PORT_HANDOFF.md`), and only in the files it names.** After any code change
+   run its self-test ladder; `./quickdemo.sh` must still end with "27 of 27 checks passed".
 
 ---
 
@@ -60,17 +70,43 @@ wrong.
 
 | change | level | where the names come from |
 |---|---|---|
-| layer scale (`scale: M4.R: 0.7`) | either | layer names: `explain --stage K` ("all R of stage K, by layer") |
+| layer scale (`scale: {M4.R: 0.7}`, or a list of `{layers: ..., scope: ...}` rules) | either | layer names: `explain --stage K` ("all R of stage K, by layer") |
 | one element (`set:`) | reduced | element names: `explain --stage K` (`R_<NET>_<RX>`) |
 | one element (`set:`) | polygon | shape names: `explain --stage K --mode polygon` (`R_<NET>_<LAYER>_<i>`) |
-| parallel insert (`between: [A, B]`) | polygon | node names in blue on the chain drawing (`NET:123`) |
+| parallel insert (`between: [A, B]` + inline `netlist:`) | polygon | node names in blue on the chain drawing (`NET:123`) |
 | parallel insert | reduced | only `NET:drv` and `NET:<receiver>` exist |
 | series insert (`series: {element, end}`) | polygon | shape name from the chain list |
 | MOSFET (`devices:`) | either | scope by stage / instance; device names as on the cell's transistor page (`XOB1/MM0@2`) |
 
-**Step 3.** Write the file. Copy the closest example in `configs/whatif/` and keep its layout:
+**Step 3.** Write the file. Everything goes in the file: `mode`, `scope`, `scale` / `set` / `devices` / `insert`,
+`sim`, and optionally `each`, `full`, `event`, `tol`, `exact` (unknown keys are refused; the command line only has
+`--changes FILE` and `--check`). An insert carries its R/C subckt inline:
 
 ```yaml
+insert:
+  - between: ["RDEC_CLK1:247", "RDEC_CLK1:344"]    # ports a b connect to these nodes, in order
+    netlist: |
+      .subckt pi200 a b
+      R1 a b 200
+      C1 a 0 2.5f
+      C2 b 0 2.5f
+      .ends
+```
+
+**Levels** (`mode:`): `polygon` (one R per layer shape), `reduced` (a few R per net), `pi` (simplest: one C1 - R - C2
+per net; elements R_<NET>_pi, C_<NET>_drv_pi, C_<NET>_rx_pi, Cc_<A>__<B>; nodes <NET>:drv and the path receiver pin).
+
+**Several cases in one file** (a sweep, or alternatives): separate them with a line `---`, at most 20. Every case is
+a complete change file (nothing is inherited) and starts with `# case: <label>`; every case needs `sim: true` to be
+simulated. The tool checks every case first (one bad case refuses the file), then runs the cases one after another, each as its own what-if
+(own page) and writes one summary table: case, delay / slew change per output.
+
+Only R and C lines; there is no shorthand like `pi:` or `rc:`. In series instead: `series: {element: E, end: "NODE"}`
+(the end of E on that node, or `end: 1` / `2`; port a goes on the element side), or `series: {node: N, move: [E1, ..]}`
+(split node N; the listed elements move to the new side). `file: x.sp` (+ `values: {R1: 200}`) reuses a file instead. Copy the closest example in `configs/whatif/` and keep its layout:
+
+```yaml
+# file: c5_m4_AB_0p7_polygon
 # question: what if the M4 run between A=RDEC_CLK1:247 and B=RDEC_CLK1:249 had 30 % less R?
 # names: shapes R_RDEC_CLK1_M4_1.._5 from `explain --stage 3 --mode polygon` (chain between those two nodes)
 mode: polygon
@@ -80,13 +116,13 @@ set: {R_RDEC_CLK1_M4_1: "*0.7", R_RDEC_CLK1_M4_2: "*0.7", R_RDEC_CLK1_M4_3: "*0.
 sim: true
 ```
 
-**Step 4.** Run it without `--sim` first:
-`python3 -m pexreduce whatif CONFIG --changes FILE.yaml` with `sim: false`, or remove `sim`. Check:
+**Step 4.** Check it first, without simulating:
+`python3 -m pexreduce whatif CONFIG --changes FILE.yaml --check`. Check:
 - the changed elements listed are the intended ones;
 - "MOSFETs changed: N" is the number you expected;
 - "outside the scope: 0".
 
-**Step 5.** Run it with `sim: true` and report the delay change the tool prints. The result page is in
+**Step 5.** Run it without `--check` (the file has `sim: true`) and report the delay change the tool prints. The result page is in
 `runs/<name>/report/explain/`.
 
 ### A3. Physical meaning the LLM must not get wrong
@@ -95,7 +131,7 @@ sim: true
   the sign again for another PDK by simulating one device.
 - **Resizing:** `NF` / `NFIN` / `M` resize the transistor. Its extracted parasitics stay as drawn; the tool reports
   this.
-- **Inserts:** an insert file holds plain R and C only. A "pi" adds caps, and caps usually dominate. If the user
+- **Inserts:** an insert (inline `netlist:` or a file) holds plain R and C only. A "pi" adds caps, and caps usually dominate. If the user
   asks for "a resistor", insert R only.
 - **Units:** values take SPICE suffixes (`2.5f`, `300`, `1k`). Factors are written `"*0.8"`; additions are `"+0.02"`.
 
@@ -107,103 +143,14 @@ Question: <e.g. "what if XRB1's NMOS had 30 mV lower Vt, at the reduced level?">
 Config: <path>
 Tool output you may use for names (copied below): <explain --list / explain --stage K output>
 Example change file to copy the style from: <one file from configs/whatif/>
-Write: the YAML file with a header comment (question + where each name came from), and the command to run it.
+Write: the YAML file with header comments (# file: short_name, # question:, # names: where each came from),
+and the command to run it.
 ```
 
 ---
 
-## Part B: porting to HSPICE / NanoSpice and StarRC / Glory / other extractors
+## Part B: porting to another simulator or extractor format
 
-### B0. What makes a port work well: the extracted netlist must carry geometry
-
-pexreduce works best when the SPF/DSPF has, on every R and C:
-
-| needed in the DSPF | used for | without it |
-|---|---|---|
-| **layer name or layer number + layer map**, per resistor | polygon level (same-layer merge), layer Pareto, layer what-ifs (`M4.R`) | polygon level degrades to lossless only; no layer what-ifs |
-| **coordinates** (resistor bbox or end points; cap x,y; pin / instance-pin x,y) | polygon chain drawings, shape length, positions | drawings without positions; level results unchanged |
-| ground caps vs coupling caps distinguishable | Miller handling, Cc to toggling nets | all coupling treated as ground |
-| per-layer coupling info (layer1 / layer2) | C layer Pareto | C explained by net only |
-| instance section with the MOSFETs and their pins (`*|I` lines) | device terminals, driver / receiver detection | **required**: the tool cannot work without it |
-| no reduction by the extractor | exact path cut | the extractor's own reduction hides shapes |
-
-How each extractor provides this:
-- **Calibre xACT:** prints all of the above, e.g. `$lvl=` + a layer map in the header, `$llx $lly $urx $ury`,
-  `$X $Y`, `// layer1= layer2=`.
-- **StarRC, Glory and others:** turn on the options that print layer and coordinate information per element. Also
-  print the instance/pin section, and switch off RC reduction. Option names differ by tool and version: look them
-  up in that tool's manual. Do not guess them.
-
-### B1. A new extractor = one new adapter file
-
-- Add `pexreduce/adapters/<tool>_dspf.py` with `read(path, ground) -> Circuit`. Use `adapters/xact_dspf.py` as the
-  pattern.
-- Select the reader by `input.format` in the config. Today the xACT reader is called directly in two places:
-  - `run.py`: the format check, which refuses anything but `xact-dspf`, then `xact_dspf.read(...)`;
-  - `explain.py`: `Context`, used when the saved state must be rebuilt.
-
-  Replace both with one small lookup, e.g. `adapters.read(cfg)`.
-- Fill the IR (`pexreduce/ir.py`):
-  - `Circuit(name, ports, ground)`.
-  - `nets[name] = Net(name, total_c)`.
-  - `nodes[n] = Node(n, net, kind, xy, inst, term)`. `kind` is `'port'`, `'devterm'` (a device pin: set `inst` and
-    `term` to `g`, `d`, `s` or `b`) or `'sub'`.
-  - `res.append(Res(name, n1, n2, ohm, layer, meta))`. `layer` is the layer **name** (map numbers through the
-    header's layer map). `meta` holds the bbox / w / l attributes as strings.
-  - `caps.append(Cap(name, n1, n2, farad, layers, xy, coupling))`. Set `coupling=False` when n2 is ground.
-  - `devices.append(Device(name, 'M', {d, g, s, b}, model, params))`.
-  - `lines[element] = line number` (used by `explain --lines`).
-- Add a PDK profile `profiles/<pdk>_<tool>.yaml` with layer groups using that tool's layer names. Layer names never
-  go into code.
-- **Do not change** `reduce/`, `path.py`, `whatif.py` or `explain*.py` for a new extractor. If they seem to need a
-  change, the adapter is filling the IR wrongly.
-
-Check:
-- `run CONFIG` passes, and the full-DSPF delay is plausible.
-- **Path cut vs full:** error below ~1 %.
-- **Polygon vs path cut:** the same error within ~0.01 percentage points. That holds only if layers were read
-  correctly.
-- `explain --stage K --mode polygon` shows sensible layers and lengths.
-
-### B2. A new simulator = one new backend module
-
-Today `pexreduce/sim/spectre.py` provides three functions, used by `run.py`, `path.py`, `whatif.py` and
-`explain.py`:
-
-```
-deck(netlist, event, workdir, saves=(), save_all=False, ...)   write the testbench (sources, PWL, loads, .tran, init)
-run(workdir)                                                    run the simulator (cached by a hash of the deck)
-waveforms(workdir) -> {signal: [values], 'time': [...]}         read the transient result
-```
-
-To port:
-- Add `sim/hspice.py`, with the same three functions; NanoSpice can usually reuse the HSPICE deck. Then select the
-  backend by `simulator.backend` in the config and replace the direct `spectre` imports with a lookup.
-- **What changes:**
-  - deck syntax: `.tran`, `.option post`, PWL sources, `.ic` / `.nodeset`, `.include`, `.temp`;
-  - the launcher command;
-  - the waveform reader (`.tr0` / `.csv`, or `.measure` results).
-- **What does not change:** the netlists. They are already HSPICE syntax; Spectre reads them through
-  `simulator lang=spice`.
-- **MOSFET parameter names:** check that the simulator accepts `nfin nf m delvtrand ids0mult u0mult` on BSIM-CMG
-  instances. Spectre silently ignores unknown names, and other simulators may too, so test each one: change it and
-  see the current change.
-
-Check:
-- `run` on the four examples with the new backend. Each level's error vs that simulator's own full-DSPF result
-  should be close to the reference numbers in `quickdemo_expected.yaml`. Small differences between simulators are
-  normal.
-- One what-if per kind (layer scale, MOSFET, insert): the sign and size should match the Spectre results.
-
-### B3. Prompt template for Part B
-
-```
-You are porting pexreduce (deterministic Python) to <HSPICE | NanoSpice | StarRC | Glory>.
-Read: docs/HANDOFF.md, docs/OFFLINE_LLM_GUIDE.md part B, pexreduce/ir.py, and the file to mirror:
-<pexreduce/adapters/xact_dspf.py | pexreduce/sim/spectre.py>.
-Sample input (first 200 lines + one full *|NET block): <paste>
-Write only: <pexreduce/adapters/<tool>_dspf.py | pexreduce/sim/<tool>.py> and the small dispatch change.
-Do not change reduce/, path.py, whatif.py, explain*.py. Do not guess extractor or simulator option names;
-list what must be checked in the manual.
-Then give the commands to verify (run on one example; quickdemo for Spectre regressions).
-```
+Moved to `docs/PORT_HANDOFF.md`: whether a port is needed at all, the module contract (`pexreduce/backends.py`),
+the sample files to collect first, the self-test ladder (`selftest`, `selftest --adapter`, `selftest --sim`,
+`demo_new_case.sh`, `quickdemo.sh`) and a prompt template.

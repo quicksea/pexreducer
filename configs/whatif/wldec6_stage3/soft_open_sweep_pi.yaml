@@ -1,0 +1,35 @@
+# file: soft_open_sweep_pi
+# question: how much does a soft open (1k / 3k / 10k) at the receiver end of RDEC_CLK1 slow WL41? (pi level)
+# Several cases in one file: each case is complete; the cases are checked first, then run one after another.
+# case: 1k
+mode: pi
+scope: {stage: 3}
+sim: true
+insert:
+  - series: {element: R_RDEC_CLK1_pi, end: "RDEC_CLK1:XWN41"}
+    netlist: |
+      .subckt rsoft a b
+      R1 a b 1k
+      .ends
+---
+# case: 3k
+mode: pi
+scope: {stage: 3}
+sim: true
+insert:
+  - series: {element: R_RDEC_CLK1_pi, end: "RDEC_CLK1:XWN41"}
+    netlist: |
+      .subckt rsoft a b
+      R1 a b 3k
+      .ends
+---
+# case: 10k
+mode: pi
+scope: {stage: 3}
+sim: true
+insert:
+  - series: {element: R_RDEC_CLK1_pi, end: "RDEC_CLK1:XWN41"}
+    netlist: |
+      .subckt rsoft a b
+      R1 a b 10k
+      .ends

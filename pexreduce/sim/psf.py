@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Spectre psfascii transient reader + waveform measurements (simulator-neutral helpers)."""
 from __future__ import annotations
 import re

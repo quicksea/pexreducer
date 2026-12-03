@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Spectre backend: build an event testbench around a SPICE-syntax subckt, run, read waveforms.
 
 Backend contract (an HSPICE/nanospice backend implements the same three functions):
@@ -18,12 +20,31 @@ from typing import Dict, Iterable, List, Optional
 from ..event import Event
 from . import psf
 
-SPECTRE = os.environ.get('PEXREDUCE_SPECTRE', '/opt/cadence/SPECTRE201/bin/spectre')
+def _find_spectre() -> str:
+    """PEXREDUCE_SPECTRE, else the development machine's install if present, else `spectre` on PATH"""
+    import shutil
+    env = os.environ.get('PEXREDUCE_SPECTRE')
+    if env:
+        return env
+    dev = '/opt/cadence/SPECTRE201/bin/spectre'
+    if os.path.exists(dev):
+        return dev
+    return shutil.which('spectre') or 'spectre'
+
+
+SPECTRE = _find_spectre()
+
+
+def configure(sim_cfg: dict) -> None:
+    """simulator.path in the run config (optional) wins over PEXREDUCE_SPECTRE and PATH"""
+    global SPECTRE
+    if sim_cfg.get('path'):
+        SPECTRE = str(sim_cfg['path'])
 _ENV = os.environ.copy()
 _ENV.pop('LD_PRELOAD', None)
-_ENV['LD_LIBRARY_PATH'] = os.pathsep.join(
-    x for x in (os.environ.get('PEXREDUCE_SPECTRE_LIBS', '/opt/cadence/SPECTRE201/tools.lnx86/lib/64bit/Ubuntu'),
-              os.environ.get('LD_LIBRARY_PATH')) if x)
+_LIBS = os.environ.get('PEXREDUCE_SPECTRE_LIBS', '/opt/cadence/SPECTRE201/tools.lnx86/lib/64bit/Ubuntu')
+if _LIBS and os.path.isdir(_LIBS):                 # extra libraries only where that folder exists
+    _ENV['LD_LIBRARY_PATH'] = os.pathsep.join(x for x in (_LIBS, os.environ.get('LD_LIBRARY_PATH')) if x)
 
 
 def subckt_ports(netlist, name: str) -> List[str]:
@@ -32,6 +53,17 @@ def subckt_ports(netlist, name: str) -> List[str]:
     if not m:
         raise ValueError(f'subckt {name} not found in {netlist}')
     return re.sub(r'\n\+', ' ', m.group(1)).split()
+
+
+def _port_case(s: str, upper: dict) -> str:
+    """a top-level name (port, or port_far of a load) in the netlist's own case (a CDL may say clk for CLK)"""
+    if '.' in s:
+        return s
+    if s.upper() in upper:
+        return upper[s.upper()]
+    if s.upper().endswith('_FAR') and s[:-4].upper() in upper:
+        return upper[s[:-4].upper()] + s[-4:]
+    return s
 
 
 def _esc(n: str) -> str:
@@ -105,7 +137,7 @@ def deck(netlist, event: Event, workdir, saves: Iterable[str] = (), save_all: bo
     if save_all:
         lines.append('saveOpts options save=allpub')
     else:
-        lines.append('save ' + ' '.join(_esc(s) for s in saves))
+        lines.append('save ' + ' '.join(_esc(_port_case(s, upper)) for s in saves))
     p = workdir / 'tb.scs'
     p.write_text('\n'.join(lines) + '\n')
     return p
@@ -132,8 +164,11 @@ def run(workdir) -> None:
     kf, raw = workdir / '.cache_key', workdir / 'raw/tran.tran.tran'
     if REUSE and kf.exists() and raw.exists() and kf.read_text() == key:
         return
-    r = subprocess.run([SPECTRE, 'tb.scs', '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
-                       cwd=workdir, env=_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    try:
+        r = subprocess.run([SPECTRE, 'tb.scs', '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
+                           cwd=workdir, env=_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    except FileNotFoundError:
+        raise RuntimeError(f'spectre not found ({SPECTRE}): put it on PATH or set PEXREDUCE_SPECTRE=/path/to/spectre')
     if r.returncode != 0:
         raise RuntimeError(f'spectre failed in {workdir}, see spectre.log')
     kf.write_text(key)

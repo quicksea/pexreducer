@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """IR -> HSPICE-syntax subcircuit (Spectre reads it via `simulator lang=spice`).
 
 Element names are kept (or given by the reducer); a '$' inline comment carries the

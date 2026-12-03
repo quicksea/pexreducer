@@ -1,0 +1,14 @@
+# Per-PDK profile template: copy, fill in, and point input.pdk_profile at it.
+# Nothing here changes the reduction; it changes names (reports, explain, what-if) and grouping.
+pdk: <your PDK>
+extractor: <glory | starrc | calibre-xact | ...>
+ground: VSS
+layer_groups:                       # names exactly as they appear after layer_names below
+  device_level: []                  # FEOL / MEOL layers (gate, contacts, diffusion)
+  gate: []
+  interconnect: []                  # metals and vias
+layer_names: {}                     # extractor's layer name -> short name, e.g. {"metal4": M4, "via3": V3}
+device_params: {}                   # the tool's device parameter -> this PDK's instance parameter. Tool names:
+                                    #   NFIN (fins), NF (fingers), M (multiplier), DELVTRAND (Vt shift, V),
+                                    #   IDS0MULT (drain-current factor), U0MULT (mobility factor)
+                                    # e.g. a planar BSIM4 PDK: {DELVTRAND: delvto, U0MULT: mulu0, NFIN: nfin}

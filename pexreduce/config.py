@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Run configuration for `pexreduce run` (spec: asap7_wldec/PLAN.md, "Config spec").
 
 load(path, overrides) -> (cfg: dict with every default filled in, events: list[Event]).
@@ -17,7 +19,7 @@ from .ir import spice_value
 DEFAULTS = {
     'name': 'run',
     'input': {'format': 'xact-dspf', 'cdl': None, 'pdk_profile': None},
-    'simulator': {'backend': 'spectre', 'includes': [], 'temp': 25,
+    'simulator': {'backend': 'spectre', 'path': None, 'includes': [], 'temp': 25,
                   'tran': {'maxstep': '2p', 'errpreset': 'conservative'}, 'jobs': 4},
     'window': '1n',
     'static': {},
@@ -32,6 +34,7 @@ DEFAULTS = {
                'metrics': [{'type': 'delay', 'from': 'trigger', 'to': 'output', 'at': ['pin', 'far'], 'th': 0.5},
                            {'type': 'slew', 'at': 'pin', 'lo': 0.1, 'hi': 0.9}]},
     'emit': {'readable': True, 'flat': False,
+             'pi': True,                           # also write (and verify) the pi level: one C1-R-C2 per net (informational)
              'pathcut': True,                      # also write (and verify) the path cut: full RC of the path, nothing reduced
              'polygon': True,                      # also write (and verify) the polygon-level netlist: one R per layer shape
              'schematic': {'enable': True,         # SVG/HTML drawings (pure Python): reduced netlist per tol
@@ -50,9 +53,71 @@ DEFAULTS = {
     'preamble': {},                 # pin -> [[time, logic], ...] conditioning steps before the trigger
     'init': {},                     # {mode: nodeset|ic, nets: {...}, bistable: {...}}
     'output_dir': 'runs/{name}',
+    'levels': None,                 # see LEVELS / resolve_levels
 }
 
 _BUS = re.compile(r'^(\w+)\[(\d+):(\d+)\]$')
+
+# the levels of a run: write the netlist, and simulate it (compared with the full DSPF simulation).
+# dspf / cdl are inputs (their netlist is always there); reduced is always written (pi, explain and whatif use it).
+LEVELS = ('dspf', 'pathcut', 'polygon', 'reduced', 'pi', 'cdl')
+LEVEL_DEFAULTS = {'dspf': {'netlist': True, 'sim': True}, 'pathcut': {'netlist': False, 'sim': False},
+                  'polygon': {'netlist': True, 'sim': True}, 'reduced': {'netlist': True, 'sim': True},
+                  'pi': {'netlist': True, 'sim': True}, 'cdl': {'netlist': True, 'sim': False}}
+LOCKED_NETLIST = ('dspf', 'reduced', 'cdl')
+
+
+def resolve_levels(raw: dict, cfg: dict, over: dict = None) -> dict:
+    """levels from the YAML `levels:` section (older configs: emit.pathcut / polygon / pi and verify.enable), then the
+    command line / GUI override `over` ({level: {netlist, sim}}). Simulating a level writes its netlist."""
+    lv = {k: dict(v) for k, v in LEVEL_DEFAULTS.items()}
+    raw_lv = (raw or {}).get('levels')
+    if raw_lv is None:                                   # older config: the emit / verify switches
+        em = (raw or {}).get('emit') or {}
+        for k in ('pathcut', 'polygon', 'pi'):
+            if k in em:
+                lv[k] = {'netlist': bool(em[k]), 'sim': bool(em[k])}
+        if 'pathcut' not in em:                          # the path cut used to be on by default
+            lv['pathcut'] = {'netlist': True, 'sim': True}
+        if ((raw or {}).get('verify') or {}).get('enable') is False:
+            for k in lv:
+                lv[k]['sim'] = False
+    if raw_lv is not None:                               # both forms in one file: say which one counts
+        old = [f'emit.{k}' for k in ('pathcut', 'polygon', 'pi') if k in ((raw or {}).get('emit') or {})]
+        if 'enable' in ((raw or {}).get('verify') or {}):
+            old.append('verify.enable')
+        if old:
+            cfg.setdefault('config_warnings', []).append(
+                f"{', '.join(old)} ignored: the levels: section decides what is written and simulated")
+    for src in (raw_lv or {}, over or {}):
+        if not isinstance(src, dict):
+            raise ValueError('levels: a mapping {dspf: {sim: true}, polygon: {netlist: true, sim: true}, ...}')
+        for k, v in src.items():
+            if k not in LEVELS:
+                raise ValueError(f'levels: unknown level {k!r}; allowed: {", ".join(LEVELS)}')
+            v = v if isinstance(v, dict) else {'sim': bool(v)}
+            bad = set(v) - {'netlist', 'sim', 'tol'}
+            if bad:
+                raise ValueError(f'levels.{k}: unknown key(s) {", ".join(sorted(bad))}; allowed: netlist, sim'
+                                 + (', tol' if k == 'reduced' else ''))
+            if 'tol' in v:
+                if k != 'reduced':
+                    raise ValueError(f'levels.{k}: tol belongs to levels.reduced')
+                cfg['reduce']['tol'] = v['tol'] if isinstance(v['tol'], list) else [v['tol']]
+            for f in ('netlist', 'sim'):
+                if f in v:
+                    lv[k][f] = bool(v[f])
+    for k in LOCKED_NETLIST:
+        lv[k]['netlist'] = True
+    if not lv['dspf']['sim']:                            # every comparison needs the full DSPF simulation
+        for k in lv:
+            lv[k]['sim'] = False
+    for k in lv:
+        if lv[k]['sim']:
+            lv[k]['netlist'] = True
+    if lv['cdl']['sim'] and not cfg['input'].get('cdl'):
+        raise ValueError('levels.cdl.sim: the config has no input.cdl')
+    return lv
 
 
 def _merge(base, over):
@@ -91,21 +156,43 @@ def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
     import yaml
     path = Path(path).resolve()
     base = path.parent
-    cfg = _merge(DEFAULTS, yaml.safe_load(path.read_text()))
-    cfg = _merge(cfg, overrides or {})
+    raw = yaml.safe_load(path.read_text()) or {}
+    overrides = dict(overrides or {})
+    lv_over = overrides.pop('levels', None)
+    cfg = _merge(DEFAULTS, raw)
+    cfg = _merge(cfg, overrides)
     rel = lambda p: None if p is None else str((base / p).resolve()) if not Path(p).is_absolute() else p
     inp = cfg['input']
     for k in ('netlist', 'cdl', 'pdk_profile'):
         inp[k] = rel(inp.get(k))
     cfg['simulator']['includes'] = [rel(p) for p in cfg['simulator']['includes']]
+    sp = cfg['simulator'].get('path')                    # a relative path (with a folder) is relative to this file
+    if sp and ('/' in str(sp)) and not Path(str(sp)).is_absolute():  # no resolve(): the spectre link must keep its name
+        import os
+        cfg['simulator']['path'] = os.path.normpath(os.path.join(str(base), str(sp)))
     cfg['loads']['file'] = rel(cfg['loads'].get('file'))
     cfg['output_dir'] = rel(cfg['output_dir'].format(name=cfg['name']))
     if not isinstance(cfg['reduce']['tol'], list):
         cfg['reduce']['tol'] = [cfg['reduce']['tol']]
+    cfg['levels'] = resolve_levels(raw, cfg, lv_over)
     cfg['static'] = expand_pins(cfg['static'])
     if not cfg['events']:
         cfg['events'] = [{'name': 'event', 'set': {}}]
     tr = cfg['trigger']
+    if not isinstance(tr, dict) or not tr.get('pin'):
+        raise ValueError('trigger: needs pin, e.g. {pin: CLK, edge: rise, t: 1n, tr: 20p}')
+    if tr.get('edge', 'rise') not in ('rise', 'fall'):
+        raise ValueError(f"trigger.edge must be rise or fall, got {tr.get('edge')!r}")
+    for i, m in enumerate((cfg.get('verify') or {}).get('metrics') or []):
+        if not isinstance(m, dict) or m.get('type') not in ('delay', 'slew'):
+            raise ValueError(f'verify.metrics[{i}].type must be delay or slew, got {m!r}')
+        ats = m.get('at', 'pin')
+        for a in (ats if isinstance(ats, list) else [ats]):
+            if a not in ('pin', 'far'):
+                raise ValueError(f'verify.metrics[{i}].at must be pin, far or [pin, far], got {a!r}')
+    im = (cfg.get('init') or {}).get('mode', 'nodeset') if isinstance(cfg.get('init'), dict) else 'nodeset'
+    if im not in ('nodeset', 'ic'):
+        raise ValueError(f'init.mode must be nodeset or ic, got {im!r}')
     sim = cfg['simulator']
     dis = cfg['discovery']
     events = []

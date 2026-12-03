@@ -1,35 +1,54 @@
-"""pexreduce whatif: local R/C and MOSFET changes at the reduced or the polygon level, optionally re-simulated.
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
+"""pexreduce whatif: local R/C and MOSFET changes at the polygon, reduced or pi level, optionally re-simulated.
 
-Scope (CLI or `scope:` in the file; lists allowed, mixed, a net named twice counts once):
-  --stage 2 3   --inst XRB1 XWN41   --net RDEC_CLK1   --scope path
+  python3 -m pexreduce whatif CONFIG --changes FILE.yaml [--check]
+Everything about the change is in the change file (keys below); --check = show what would change, never simulate.
+
+Scope (`scope:` in the file; lists allowed, mixed, a net named twice counts once):
+  scope: {stage: [2, 3], inst: [XRB1, XWN41], net: RDEC_CLK1}   or   scope: {path: true}
   stage K = the net after the K-th path cell (explain --list); inst I = the net(s) driven by instance I.
   For MOSFET changes a stage means its driver cell; an instance means all devices of that cell.
-  Every rule may carry its own scope (YAML). Nothing outside the declared scopes changes; the output checks this.
+  Every rule may carry its own scope. Nothing outside the declared scopes changes; the output checks this.
 
 R/C changes:
-  scale: layer factors, e.g. M4.R=0.8 M3.C=1.2. Optional `elements` restricts a rule to those elements (a layer
-         change inside one reduced element, via its provenance).
-  set:   element values: NAME=VALUE (ohm / F, SPICE suffixes ok) or NAME*F (a factor). Applied after scaling.
-MOSFET changes (BSIM-CMG instance parameters; same devices at both levels):
+  scale: layer factors: a list of rules [{layers: {M4.R: 0.8, M3.C: 1.2}}, ...], or short {M4.R: 0.8, M3.C: 1.2}
+         (one rule, the file's scope). Optional `elements` / `scope` per rule: `elements` restricts it to those
+         elements (a layer change inside one reduced element, via its provenance).
+  set:   element values: NAME: VALUE (ohm / F, SPICE suffixes ok) or NAME: "*F" (a factor). Applied after scaling.
+MOSFET changes (`devices:`; BSIM-CMG instance parameters; same devices at both levels):
   NFIN (fins per finger), NF (fingers), M (multiplier), DELVTRAND (V; positive lowers |Vt| in ASAP7 BSIM-CMG v107,
   check the sign for your PDK), IDS0MULT (drain-current multiplier), U0MULT (mobility multiplier).
   Values: V (absolute), *F (factor), +D (added; +-0.02 subtracts). NFIN/NF/M resize the transistor: its extracted
   parasitics stay as drawn (reported as an approximation).
-  CLI: --dev [PATTERN.]PARAM=V ...   PATTERN = device name inside the cell (MM0, MM0*, default all) or a full
-       name with the instance (XOB1/MM0@2: explicit, overrides the scope); --dev-type nmos|pmos; --dev-out (only
-       devices whose drain/source sits on the stage's output net).
-Netlist insertion (R/C subckt from a .sp or CDL file, flattened; see pexreduce/insert.py):
+  match: device name inside the cell (MM0, MM0*, default all) or a full name with the instance (XOB1/MM0@2:
+  explicit, overrides the scope); type: nmos|pmos; output_only: true (only devices whose drain/source sits on the
+  stage's output net).
+Netlist insertion (R/C subckt, inline `netlist:` text or a .sp / CDL `file:`, flattened; see pexreduce/insert.py):
+  insert:
+    - between: [RDEC_CLK1:247, RDEC_CLK1:344]          # parallel path, inline subckt (ports a b in this order)
+      netlist: |
+        .subckt pi200 a b
+        R1 a b 200
+        C1 a 0 2.5f
+        C2 b 0 2.5f
+        .ends
   insert: [{file: par.sp, subckt: par_rc, between: [QN1:drv, XOB1.A]},                 # parallel path
            {file: ser.sp, series: {element: R_QN1_M3_0, end: 2}},                       # series at an element end
+           {file: ser.sp, series: {element: R_QN1_M3_0, end: "QN1:62"}},               # end given by its node
            {file: ser.sp, series: {node: QN1:62, move: [R_QN1_Gate_1_0]}}]              # split a node
-  CLI: --insert FILE[:SUBCKT]@NODE1,NODE2   --insert-series FILE[:SUBCKT]@ELEMENT[#END]
   Polygon level: any node / shape (accurate). Reduced level: driver and receiver-pin nodes only.
-Options: --sim (base vs what-if), --each (also each scope unit / insert alone: splits the delay change),
-         --full (MOSFET changes and inserts only, no R/C value changes: also simulate the full DSPF with them;
-         slow, off by default; inserts must use DSPF node / element names, i.e. polygon-level names).
+  Pi level: the two ends, NET:drv and the path receiver pin (R_<NET>_pi, C_<NET>_drv_pi, C_<NET>_rx_pi).
+Run options (also in the file):
+  sim: true      base vs what-if simulation (same stimulus); --check on the command line turns it off for one call
+  each: true     also each scope unit / insert alone (splits the delay change)
+  full: true     MOSFET changes and inserts only: also simulate the full DSPF with them (slow; DSPF names only)
+  event: A41     which event of the run (default: the first);  tol: 0.3  which reduced result (default: the config's)
+  exact: true    scale only, one stage / inst / net: re-reduce from the scaled DSPF instead of changing the reduced
+                 elements in place (the tree may re-merge at tol boundaries)
 
 YAML example:
-  mode: polygon                                   # reduced | polygon
+  mode: polygon                                   # polygon | reduced | pi
   scope: {stages: [2, 3], insts: [XRB1]}          # default scope; or {path: true}
   scale:
     - {layers: {M4.R: 0.8, M3.C: 1.2}}
@@ -43,10 +62,17 @@ YAML example:
   sim: true
   each: false
   full: false
+  event: A41
+  tol: 0.3
+
+Several cases in one file (a sweep, alternatives): separate them with a line `---` (at most 20); every case is a complete
+change file starting with `# case: <label>`. Every case is checked first (one bad case refuses the file); then the
+cases run one after another, each as its own what-if with its own page; the call's page is the summary table.
 """
 from __future__ import annotations
 import copy
 import fnmatch
+import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -58,6 +84,7 @@ DEV_PARAMS = {             # name -> (default when absent, kind)
     'DELVTRAND': (0.0, 'any'), 'IDS0MULT': (1.0, 'pos'), 'U0MULT': (1.0, 'pos'),
 }
 RESIZE = {'NFIN', 'NF', 'M'}
+PNAME: Dict[str, str] = {}   # tool parameter -> the PDK's instance parameter name (profile device_params)
 
 
 # ------------------------------------------------------------------ change spec
@@ -114,7 +141,8 @@ def _dev_rule(r, where) -> dict:
         P = str(k).upper()
         if P not in DEV_PARAMS:
             raise SystemExit(f'{where}: device parameter {k!r} not supported; use one of '
-                             f'{", ".join(DEV_PARAMS)} (Spectre ignores unknown names with only a warning)')
+                             f'{", ".join(DEV_PARAMS)} (Spectre ignores unknown names with only a warning; a PDK with other names: '
+                             f'device_params in the PDK profile)')
         sets[P] = _parse_dev_value(P, v)
     if not sets:
         raise SystemExit(f'{where}: no parameter to set')
@@ -126,60 +154,151 @@ def _dev_rule(r, where) -> dict:
                 scope=norm_scope(r['scope']) if r.get('scope') else None)
 
 
-def build_spec(args) -> dict:
-    spec = {}
-    if getattr(args, 'changes', None):
-        import yaml
-        spec = yaml.safe_load(Path(args.changes).read_text()) or {}
+INSERT_KEYS = ('netlist', 'file', 'subckt', 'between', 'series', 'values', 'name')
+SPEC_KEYS = ('mode', 'scope', 'scale', 'set', 'devices', 'insert', 'sim', 'each', 'full', 'event', 'tol', 'exact')
+
+
+def build_spec(args, doc=None) -> dict:
+    """the change file is the only description of the change; --check only turns the simulation off.
+    doc: one case of a multi-case file (already parsed)"""
+    import yaml
+    path = getattr(args, 'changes', None)
+    if not path:
+        raise SystemExit('whatif: --changes FILE.yaml is required (every change is written in the change file; '
+                         'examples: configs/whatif/)')
+    spec = (yaml.safe_load(Path(path).read_text()) if doc is None else doc) or {}
+    if not isinstance(spec, dict):
+        raise SystemExit(f'{path}: the change file must be a YAML mapping (key: value lines)')
+    unknown = [k for k in spec if k not in SPEC_KEYS]
+    if unknown:
+        raise SystemExit(f'{path}: unknown key(s) {", ".join(map(str, unknown))}; allowed: {", ".join(SPEC_KEYS)}')
+    spec['scale'] = _check_shapes(path, spec)
     rules = []
     for r in spec.get('scale') or []:
         rules.append(dict(layers=_parse_scale_items([r.get('layers', {})]), elements=r.get('elements'),
                           scope=norm_scope(r['scope']) if r.get('scope') else None))
-    if args.scale:
-        rules.append(dict(layers=_parse_scale_items(args.scale), elements=list(args.element) if args.element else None,
-                          scope=None))
-    sets = {}
-    for k, v in (spec.get('set') or {}).items():
-        sets[str(k)] = _parse_set_value(v)
-    for item in args.set or []:
-        if '=' in item:
-            k, v = item.split('=', 1)
-        elif '*' in item:
-            k, v = item.split('*', 1)
-            v = '*' + v
-        else:
-            raise SystemExit(f'--set {item}: use NAME=VALUE or NAME*FACTOR')
-        sets[k] = _parse_set_value(v)
+    sets = {str(k): _parse_set_value(v) for k, v in (spec.get('set') or {}).items()}
     devs = [_dev_rule(r, f'devices[{k}]') for k, r in enumerate(spec.get('devices') or [])]
-    from . import insert as INS
     inserts = [dict(x) for x in (spec.get('insert') or [])]
-    inserts += INS.parse_cli(getattr(args, 'insert', None)) + INS.parse_cli(getattr(args, 'insert_series', None), True)
-    cli_dev = {}
-    for item in getattr(args, 'dev', None) or []:
-        if '=' not in item:
-            raise SystemExit(f'--dev {item}: use [PATTERN.]PARAM=VALUE')
-        k, v = item.split('=', 1)
-        pat, P = k.rsplit('.', 1) if '.' in k else ('*', k)
-        cli_dev.setdefault(pat, {})[P] = v
-    for pat, st in cli_dev.items():
-        devs.append(_dev_rule(dict(match=pat, type=getattr(args, 'dev_type', None),
-                                   output_only=getattr(args, 'dev_out', False), set=st), f'--dev {pat}'))
     scope = norm_scope(spec.get('scope'))
-    cli = norm_scope(dict(stage=args.stage, inst=getattr(args, 'inst', None), net=args.net,
-                          path=getattr(args, 'scope', None) == 'path'))
-    if not _empty(cli):
-        scope = cli
-    mode = args.mode or spec.get('mode') or 'reduced'
+    mode = spec.get('mode') or 'reduced'
+    if mode not in ('reduced', 'polygon', 'pi'):
+        raise SystemExit(f'{path}: mode must be polygon, reduced or pi, not {mode!r}')
     if not rules and not sets and not devs and not inserts:
-        raise SystemExit('whatif: nothing to change (give --scale, --set, --dev, --insert or --changes FILE)')
+        raise SystemExit(f'{path}: nothing to change (scale, set, devices or insert)')
     if _empty(scope) and (any(r['scope'] is None for r in rules) or any(d['scope'] is None for d in devs)
                           or (not rules and not devs and not inserts)):
-        raise SystemExit('whatif: give a scope: --stage K.., --inst I.., --net N.. or --scope path '
-                         '(or scope: in the file, or a scope on every rule)')
-    base_dir = str(Path(args.changes).parent) if getattr(args, 'changes', None) else '.'
-    return dict(mode=mode, scope=scope, rules=rules, set=sets, devices=devs, insert=inserts, base_dir=base_dir,
-                sim=bool(args.sim or spec.get('sim')), each=bool(getattr(args, 'each', False) or spec.get('each')),
-                full=bool(getattr(args, 'full', False) or spec.get('full')))
+        raise SystemExit(f'{path}: give a scope: scope: {{stage: K}} / {{inst: I}} / {{net: N}} / {{path: true}}, '
+                         'or a scope on every rule')
+    tol = spec.get('tol')
+    return dict(mode=mode, scope=scope, rules=rules, set=sets, devices=devs, insert=inserts,
+                base_dir=str(Path(path).parent), sim=bool(spec.get('sim')) and not getattr(args, 'check', False),
+                each=bool(spec.get('each')), full=bool(spec.get('full')),
+                event=str(spec['event']) if spec.get('event') is not None else None,
+                tol=float(tol) if tol is not None else None, exact=bool(spec.get('exact')),
+                raw_scale=spec['scale'])
+
+
+def _check_shapes(path, spec) -> list:
+    """every section has the right YAML shape (a clear message instead of a traceback); returns scale as a list.
+    scale may be written short, {M4.R: 1.3, M4.C: 0.8} = one rule with the file's scope."""
+    def bad(key, want, got):
+        raise SystemExit(f'{path}: {key} must be {want}, not {type(got).__name__} ({str(got)[:60]})')
+    lay = re.compile(r'^[A-Za-z0-9_]+\.[RrCc]$')
+    sc = spec.get('scale')
+    if isinstance(sc, dict):
+        sc = [sc] if 'layers' in sc else [dict(layers=sc)]
+    elif sc is None:
+        sc = []
+    elif not isinstance(sc, list):
+        bad('scale', 'a mapping {M4.R: 0.8} or a list of {layers: {M4.R: 0.8}}', sc)
+    for k, r in enumerate(sc):
+        if not isinstance(r, dict) or not isinstance(r.get('layers'), dict):
+            bad(f'scale[{k}]', '{layers: {M4.R: 0.8, M3.C: 1.2}} (optional elements, scope)', r)
+        extra = [x for x in r if x not in ('layers', 'elements', 'scope')]
+        if extra:
+            raise SystemExit(f'{path}: scale[{k}]: unknown key(s) {", ".join(map(str, extra))}; allowed: layers, elements, scope')
+        for name, v in r['layers'].items():
+            if not lay.match(str(name)):
+                raise SystemExit(f'{path}: scale[{k}]: {name!r} is not LAYER.R or LAYER.C (e.g. M4.R)')
+            try:
+                float(v)
+            except (TypeError, ValueError):
+                raise SystemExit(f'{path}: scale[{k}]: {name}: {v!r} is not a number (a factor, e.g. 0.8)')
+        if r.get('scope') is not None and not isinstance(r['scope'], dict):
+            bad(f'scale[{k}].scope', 'a mapping, e.g. {stage: 3}', r['scope'])
+    for key, want in (('scope', 'a mapping, e.g. {stage: 3} or {path: true}'),
+                      ('set', 'a mapping NAME: VALUE, e.g. {R_QN1_XOB1: 200, C_QN1_drv: "*0.8"}')):
+        if spec.get(key) is not None and not isinstance(spec[key], dict):
+            bad(key, want, spec[key])
+    for key, want in (('devices', 'a list of {set: {PARAM: V}} (optional scope, match, type, output_only)'),
+                      ('insert', 'a list of {file: F, between: [N1, N2]} or {file: F, series: {...}}')):
+        v = spec.get(key)
+        if v is None:
+            continue
+        if isinstance(v, dict):
+            v = spec[key] = [v]
+        if not isinstance(v, list) or not all(isinstance(x, dict) for x in v):
+            bad(key, want, v)
+    for k, ins in enumerate(spec.get('insert') or [], 1):
+        how = ('an insert is a small R/C subckt, inline or from a file: {between: [N1, N2], netlist: "|" block with '
+               '.subckt NAME a b / R1 a b 200 / C1 a 0 2.5f / .ends} or {file: pi.sp, between: [N1, N2]} '
+               '(series: {element: E, end: 2} instead of between); values: {R1: 200} overrides element values')
+        extra = [x for x in ins if x not in INSERT_KEYS]
+        if extra:
+            raise SystemExit(f'{path}: insert#{k}: unknown key(s) {", ".join(map(str, extra))}; allowed: '
+                             f'{", ".join(INSERT_KEYS)}. {how}')
+        if bool(ins.get('file')) == bool(ins.get('netlist')):
+            raise SystemExit(f'{path}: insert#{k}: give exactly one of netlist: (inline SPICE text) or file:. {how}')
+        if ins.get('netlist') is not None and not isinstance(ins['netlist'], str):
+            bad(f'insert#{k}.netlist', 'SPICE text (a YAML "|" block: .subckt NAME a b ... .ends)', ins['netlist'])
+        if bool(ins.get('between')) == bool(ins.get('series')):
+            raise SystemExit(f'{path}: insert#{k}: give exactly one of between: [N1, N2] (parallel) or series: {{...}}')
+        if ins.get('between') is not None and (not isinstance(ins['between'], list) or len(ins['between']) < 2):
+            bad(f'insert#{k}.between', 'a list of node names, e.g. ["RDEC_CLK1:247", "RDEC_CLK1:249"]', ins['between'])
+        se = ins.get('series')
+        if se is not None:
+            if not (isinstance(se, dict) and bool(se.get('element')) != bool(se.get('node'))):
+                bad(f'insert#{k}.series', '{element: E, end: 1 | 2 | a node of E} or {node: N, move: [E, ..]}', se)
+            extra = set(se) - ({'element', 'end'} if se.get('element') else {'node', 'move'})
+            if extra:
+                bad(f'insert#{k}.series', 'with element: only end; with node: only move', ', '.join(sorted(extra)))
+            if se.get('element') and 'end' in se and not (str(se['end']) in ('1', '2') or ':' in str(se['end'])):
+                bad(f'insert#{k}.series.end', '1, 2, or a node name at one end of that element (e.g. "NET:247")',
+                    se['end'])
+            if se.get('node') and not (isinstance(se.get('move'), list) and se['move']):
+                bad(f'insert#{k}.series.move', 'a list of the elements to put on the new side of the node',
+                    se.get('move'))
+        if ins.get('values') is not None and not isinstance(ins['values'], dict):
+            bad(f'insert#{k}.values', 'a mapping ELEMENT: VALUE, e.g. {R1: 200, C1: 2.5f}', ins['values'])
+        if ins.get('netlist'):
+            from .insert import parse_subckt
+            parse_subckt(ins['netlist'], ins.get('subckt'), f'{path}: insert#{k} netlist')   # refuses non-R/C, no .subckt
+            continue
+        f = Path(path).parent / str(ins['file'])
+        if not f.exists():
+            raise SystemExit(f'{path}: insert#{k}: file {ins["file"]} not found (paths are relative to the change '
+                             f'file\'s folder {Path(path).parent})')
+    return sc
+
+
+def _exact(args, spec) -> int:
+    """exact: true -> the re-reduction method (explain.whatif): layer scale on one net, then cut + reduce again"""
+    from types import SimpleNamespace
+    from .explain import whatif as exact
+    if spec['set'] or spec['devices'] or spec['insert']:
+        raise SystemExit('exact: true takes scale: only (layer factors on one net)')
+    if any(r.get('elements') or r.get('scope') for r in spec['raw_scale']):
+        raise SystemExit('exact: true: no elements / per-rule scope; one scope: for the file')
+    sc = spec['scope']
+    units = [('stage', v) for v in sc['stages']] + [('inst', v) for v in sc['insts']] + [('net', v) for v in sc['nets']]
+    if len(units) != 1 or sc['path']:
+        raise SystemExit('exact: true: one stage / inst / net at a time')
+    items = [f'{k}={v}' for r in spec['raw_scale'] for k, v in (r.get('layers') or {}).items()]
+    ns = SimpleNamespace(config=args.config, event=spec['event'], tol=spec['tol'], stage=None, inst=None, net=None,
+                         scale=items, sim=spec['sim'], all=False, exact=True)
+    setattr(ns, units[0][0], units[0][1])
+    return exact(ns)
 
 
 def describe(spec) -> str:
@@ -195,7 +314,8 @@ def describe(spec) -> str:
                      + ' ' + ' '.join(f'{P}{_dv(h, v)}' for P, (h, v) in d['set'].items())
                      + (f' [{_scope_text(d["scope"])}]' if d['scope'] else ''))
     for i in spec.get('insert', []):
-        parts.append(f"insert {Path(i['file']).name}" + (f":{i['subckt']}" if i.get('subckt') else '')
+        parts.append((f"insert {Path(i['file']).name}" if i.get('file') else 'insert (inline netlist)')
+                     + (f":{i['subckt']}" if i.get('subckt') else '')
                      + (f" between {','.join(i['between'])}" if 'between' in i else
                         f" series {i['series'].get('element') or i['series'].get('node')}"))
     return '; '.join(parts)
@@ -314,8 +434,9 @@ def _dinst(did: str) -> str:
 
 
 def _getp(d, P) -> Tuple[Optional[str], Optional[float]]:
+    want = PNAME.get(P, P).upper()
     for k, v in d.params.items():
-        if k.upper() == P:
+        if k.upper() == want:
             return k, spice_value(str(v))
     return None, None
 
@@ -372,7 +493,7 @@ def apply_devices(ckt, rules, units_of_rule, net_of) -> Tuple[Dict[str, Dict[str
                 if kind == 'pos' and val <= 0:
                     raise SystemExit(f'{did} {P}: must be > 0')
                 state[(d.name, P)] = val
-                new.setdefault(d.name, {})[key or P.lower()] = _fmt(P, val)
+                new.setdefault(d.name, {})[key or PNAME.get(P, P.lower())] = _fmt(P, val)
                 rows.append([did, d.model, P, f'{_fmt(P, cur)} (default)' if old is None else _fmt(P, old),
                              _fmt(P, val), f'dev#{k + 1}'])
         if not hit:
@@ -410,7 +531,7 @@ def full_with_devices(ctx, dev_new, path: Path, inserts=None, base_dir='.') -> P
             continue
         i += 1
     if todo:
-        raise SystemExit(f'--full: device line(s) not found in the DSPF: {", ".join(list(todo)[:4])}')
+        raise SystemExit(f'full: device line(s) not found in the DSPF: {", ".join(list(todo)[:4])}')
     if inserts:
         from . import insert as INS
         lines = INS.full_text(lines, ctx.ckt, inserts, ctx.cinfo, base_dir)
@@ -455,9 +576,13 @@ def _simulate(ctx, pairs, wd: Path, simdirs=None):
 def _write_if_changed(write, path: Path):
     """write(tmp) -> netlist; keep the existing file (and its time stamp) when the content is the same, so the
     simulator cache (key: deck + include files' size and time) recognises an unchanged base"""
-    tmp = path.with_name(path.name + '.new')
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.new')          # cases of a multi-case file run in parallel
     write(tmp)
-    if path.exists() and path.read_bytes() == tmp.read_bytes():
+    try:
+        same = path.exists() and path.read_bytes() == tmp.read_bytes()
+    except FileNotFoundError:                          # replaced by a parallel case at this moment
+        same = False
+    if same:
         tmp.unlink()
     else:
         tmp.replace(path)
@@ -465,21 +590,50 @@ def _write_if_changed(write, path: Path):
 
 
 # ------------------------------------------------------------------ main
+MAX_CASES = 20
+
+
+def split_cases(path) -> List[Tuple[str, dict]]:
+    """a change file may hold several cases, separated by a line `---`; each case is a complete change file.
+    -> [(label, document)]; label from a `# case: ...` comment in that case, else 'case K'"""
+    import yaml
+    text = Path(path).read_text()
+    out = []
+    for chunk in re.split(r'(?m)^---[ \t]*$', text):
+        try:
+            doc = yaml.safe_load(chunk)
+        except yaml.YAMLError as e:
+            raise SystemExit(f'{path}: case {len(out) + 1}: not valid YAML: {str(e).splitlines()[0]}')
+        if doc is None:                                    # only comments / empty (e.g. before a leading ---)
+            continue
+        m = re.search(r'(?m)^#\s*case:\s*(.+?)\s*$', chunk)
+        out.append((m.group(1) if m else f'case {len(out) + 1}', doc))
+    return out
+
+
 def main(args) -> int:
     from .explain import Context
     from . import report
-    spec = build_spec(args)
-    if getattr(args, 'exact', False):
-        from .explain import whatif as exact
-        for k in ('stage', 'inst', 'net'):
-            v = getattr(args, k, None)
-            if isinstance(v, list):
-                if len(v) > 1:
-                    raise SystemExit('--exact: one stage / inst / net at a time')
-                setattr(args, k, v[0])
-        return exact(args)
-    ctx = Context(args.config, args.event, args.tol)
-    ctx.show_all = bool(getattr(args, 'all', False))
+    cases = split_cases(args.changes)
+    case = getattr(args, 'case', None)
+    if case:                                               # one case of a multi-case file (run by _multi)
+        if not 1 <= case <= len(cases):
+            raise SystemExit(f'{args.changes}: no case {case} (the file has {len(cases)})')
+        label, doc = cases[case - 1]
+        spec = build_spec(args, doc)
+        if report.REC is not None:
+            report.REC.extra['case'] = label
+    elif len(cases) > 1:
+        return _multi(args, cases)
+    else:
+        spec = build_spec(args)
+    if spec['exact']:
+        return _exact(args, spec)
+    ctx = Context(args.config, spec['event'], spec['tol'])
+    from . import backends as B
+    PNAME.clear()
+    PNAME.update(B.profile(ctx.cfg).device_params)
+    ctx.show_all = False
     segs = ctx.segments()
     units = scope_units(ctx, spec['scope'], segs) if not _empty(spec['scope']) else []
     rule_units = [scope_units(ctx, r['scope'], segs) if r['scope'] else units for r in spec['rules']]
@@ -495,9 +649,14 @@ def main(args) -> int:
     import time as _time
     wd = Path(ctx.cfg['output_dir']) / ctx.ev.name / 'whatif' / \
         f"{_time.strftime('%Y%m%d_%H%M%S')}_{spec['mode']}_{tag}"      # one folder per call: pages keep their files
-    k = 2
-    while wd.exists():
-        wd = wd.with_name(wd.name.split('~')[0] + f'~{k}'); k += 1
+    k, base_name = 2, wd.name
+    wd.parent.mkdir(parents=True, exist_ok=True)
+    while True:                                  # claim the folder atomically: cases of a multi-case file run in parallel
+        try:
+            wd.mkdir()
+            break
+        except FileExistsError:                  # no '~' in the name: Spectre cuts include paths at it
+            wd = wd.with_name(f'{base_name}_{k}'); k += 1
     if report.REC is not None:
         report.REC.mode, report.REC.what, report.REC.changes = spec['mode'], where, describe(spec)
     print(f"what-if, {spec['mode']} level, scope: {where}")
@@ -559,7 +718,7 @@ def main(args) -> int:
             for k, i in enumerate(ins, 1):
                 parts.append((dict(label=f'insert#{k}', nets=[], insts=[]), {}, {}, [i]))
             if len(parts) < 2:
-                print('  --each: only one scope unit / insert; nothing to split')
+                print('  each: only one scope unit / insert; nothing to split')
             else:
                 for k, (u, n_, d_, i_) in enumerate(parts, 1):
                     variants.append((f'each{k}', n_, d_, i_))
@@ -570,11 +729,11 @@ def main(args) -> int:
             _report_each(res, each_units)
         if spec['full']:
             if new:
-                print('  --full skipped: the change list has R/C value changes; the full DSPF only takes MOSFET '
+                print('  full skipped: the change list has R/C value changes; the full DSPF only takes MOSFET '
                       'changes and inserts')
-                report.note('--full skipped: R/C value changes cannot be applied to the full DSPF')
+                report.note('full skipped: R/C value changes cannot be applied to the full DSPF')
             elif not dev_new and not ins:
-                print('  --full: no MOSFET change or insert')
+                print('  full: no MOSFET change or insert')
             else:
                 fwd = wd / 'full'
                 fnl = full_with_devices(ctx, dev_new, fwd / 'full_whatif.dspf', ins, spec['base_dir'])
@@ -588,6 +747,109 @@ def main(args) -> int:
                 print(f'  full DSPF with the changes: {fnl}')
         print(f'  netlists: {wd}/base.sp, {wd}/whatif.sp')
     return 0
+
+
+def _multi(args, cases) -> int:
+    """several cases in one file: check every case first (one bad case refuses the file), then run each case as its
+    own what-if (own page), one after another (the first one simulates the shared base; the others reuse it)"""
+    import json
+    import os
+    import subprocess
+    import sys
+    import time as _time
+    from . import report
+    from .config import load
+    path = args.changes
+    n = len(cases)
+    if n > MAX_CASES:
+        raise SystemExit(f'{path}: {n} cases; at most {MAX_CASES} in one file (split it into several files)')
+    for k, (label, doc) in enumerate(cases, 1):
+        try:
+            build_spec(args, doc)
+        except SystemExit as e:
+            raise SystemExit(f'{path}: case {k} ({label}): {str(e).replace(str(path) + ": ", "")}')
+    sims = [bool(d.get('sim')) for _, d in cases]
+    if any(sims) and not all(sims) and not args.check:
+        raise SystemExit(f'{path}: sim: true in cases {", ".join(str(k + 1) for k, s in enumerate(sims) if s)} only; '
+                         'give it in every case (or in none: then it is a check)')
+    simulate = all(sims) and not args.check
+    cfg, events = load(args.config)
+    ev = cases[0][1].get('event') or events[0].name
+    report.set_run(cfg['output_dir'], ev)
+    group = f"{_time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
+    labels = [lb for lb, _ in cases]
+    if report.REC is not None:
+        report.REC.mode = str(cases[0][1].get('mode', 'reduced'))
+        report.REC.what = f'{n} cases'
+        report.REC.changes = f'{n} cases: ' + ', '.join(labels)
+    print(f"multi-case what-if: {n} cases ({', '.join(labels)}), " + ('checking every case, then simulating'
+                                                                      if simulate else 'check only'))
+
+    def child(k, check, page):
+        cmd = [sys.executable, '-m', 'pexreduce', 'whatif', args.config, '--changes', str(path), '--case', str(k)] \
+            + (['--check'] if check else []) + ([] if page else ['--no-page'])
+        t0 = _time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PEXREDUCE_GROUP=group))
+        return k, p.returncode, (p.stdout + p.stderr).rstrip(), _time.time() - t0
+
+    def show(k, rc, out, dt):
+        print(f"\n=== case {k}: {labels[k - 1]}  ({'ok' if rc == 0 else 'FAILED, exit ' + str(rc)}, {dt:.0f} s) ===")
+        print(out)
+
+    # 1. check every case (names, nodes, elements); one bad case refuses the whole file
+    checked = [child(k, True, False) for k in range(1, n + 1)]
+    bad = [c for c in checked if c[1] != 0]
+    if bad or not simulate:
+        for c in (bad if simulate else checked):
+            show(*c)
+        if bad:
+            print(f"\nrefused: case {', '.join(str(c[0]) for c in bad)} failed the check; nothing was simulated")
+            report.note(f"refused: case {', '.join(str(c[0]) for c in bad)} failed the check")
+            return 1
+        report.table('Cases', ['case', 'label'], [[k, lb] for k, lb in enumerate(labels, 1)],
+                     'checked only (no sim: true)')
+        return 0
+
+    # 2. simulate, one case after another (no parallel what-ifs)
+    done = {}
+    for k in range(1, n + 1):
+        r = child(k, False, True); done[k] = r; show(*r)
+
+    # 3. summary: one row per case, from the history entries the cases wrote
+    hist = Path(cfg['output_dir']) / 'report' / 'explain' / 'history.json'
+    H = json.loads(hist.read_text()) if hist.exists() else []
+    byp = {h['page']: h for h in H if h.get('group') == group}
+    rows, cases_out, keys = [], [], []
+    for k in range(1, n + 1):
+        _, rc, out, _ = done[k]
+        m = re.search(r'(?m)^page: (.+)$', out)
+        h = byp.get(Path(m.group(1)).name, {}) if m else {}
+        for mk in h.get('metrics', {}):
+            if mk not in keys and (mk.endswith('delay_ps') or mk.endswith('slew_ps')):
+                keys.append(mk)
+        err = '' if rc == 0 else next((ln for ln in reversed(out.splitlines()) if ln.strip()), '')
+        cases_out.append(dict(label=labels[k - 1], page=h.get('page', ''), rc=rc, changes=h.get('changes', ''),
+                              headline=h.get('headline', '') or err, metrics=h.get('metrics', {})))
+    keys.sort(key=lambda s: not s.endswith('delay_ps'))          # delays first, in the order the cases report them
+    pct = lambda v: f'{100 * (v[1] - v[0]) / v[0]:+.2f}%' if v and v[0] else ''
+    for k, c in enumerate(cases_out, 1):
+        rows.append([k, c['label'], c['changes'] if c['rc'] == 0 else 'FAILED: ' + c['headline']]
+                    + [pct(c['metrics'].get(mk)) for mk in keys]
+                    + [report.link(c['page'], 'open') if c['page'] else ''])
+    print(f"\n=== summary: {n} cases ===")
+    w = max(len(lb) for lb in labels)
+    print('  ' + f"{'case':{w}s}  " + '  '.join(f'{mk:>22s}' for mk in keys))
+    for c in cases_out:
+        print('  ' + f"{c['label']:{w}s}  " + ('  '.join(f'{pct(c["metrics"].get(mk)):>22s}' for mk in keys)
+                                              if c['rc'] == 0 else 'FAILED: ' + c['headline']))
+    report.table('Cases (change vs base, each case simulated on its own)', ['#', 'case', 'change'] + keys + ['page'],
+                 rows, 'each case has its own page (drawings, element tables, waveforms)')
+    if report.REC is not None:
+        report.REC.extra.update(group_id=group, cases=cases_out)
+        if keys:
+            report.REC.headline = f'{keys[0]}: ' + ', '.join(f"{c['label']} {pct(c['metrics'].get(keys[0])) or 'failed'}"
+                                                              for c in cases_out)
+    return 0 if all(c['rc'] == 0 for c in cases_out) else 1
 
 
 def _fmt_change(name, o, w) -> str:
@@ -660,6 +922,9 @@ def _drawings(ctx, lv, spec, units, segs, new, why, dev_rows, wd, where):
             path = X.draw_segment(ctx, seg, wd, log=lambda *a: None, mark=mark, name=stem)['svg']
         print(f'  detail (stage {seg["stage"]}, marked): {path}')
     for p in pts:
+        if p.get('netlist'):                                  # keep the inline subckt as a file, for the record
+            (wd / f"insert_{p['prefix']}.sp").write_text(str(p['netlist']).rstrip() + '\n')
+            print(f"  inline netlist {p['prefix']}: {wd / ('insert_' + p['prefix'] + '.sp')}")
         sv = INS.subckt_svg(p['sub'], wd / f"insert_{p['prefix']}.svg", p['label'])
         if sv:
             print(f"  inserted netlist {p['prefix']}: {sv}")
@@ -680,6 +945,8 @@ class _Level:
             from .explain_polygon import PolyView
             self.pv = PolyView(ctx)
             self.ckt = self.pv.pg
+        elif mode == 'pi':
+            self.ckt = ctx.pi
         else:
             self.ckt = ctx.red
         self.old = {e.name: e.value for e in list(self.ckt.res) + list(self.ckt.caps)}
@@ -687,7 +954,7 @@ class _Level:
 
     def names_on(self, nets) -> List[str]:
         ctx = self.ctx
-        if self.mode != 'polygon':
+        if self.mode == 'reduced':
             out = []
             for n in nets:
                 out += [e for e in ctx.net_elements(n) if e not in out]
@@ -700,8 +967,8 @@ class _Level:
 
     def contrib_of(self, n):
         ctx = self.ctx
-        if self.mode != 'polygon':
-            kind, val, contrib = ctx.contributors(n)
+        if self.mode in ('reduced', 'pi'):
+            kind, val, contrib = ctx.contributors(n) if self.mode == 'reduced' else ctx.pi_contributors(n)
             return kind, val, [(o, w, (lay,) if kind == 'R' else _layers_of(lay)) for o, w, lay in contrib]
         pv, pg = self.pv, self.ckt
         e = pv.res.get(n)
@@ -718,7 +985,8 @@ class _Level:
         import shutil
         ctx = self.ctx
         pairs, simdirs = [], {}
-        level = 'polygon' if self.mode == 'polygon' else f'tol{ctx.tol}'
+        wd.mkdir(parents=True, exist_ok=True)              # also when the drawings failed before creating it
+        level = {'polygon': 'polygon', 'pi': f'pi_tol{ctx.tol}'}.get(self.mode, f'tol{ctx.tol}')
         shared = wd.parent / f'_base_{level}'
         for tag, new, dev_new, ins in variants:
             changed = bool(new or dev_new or ins)
@@ -735,12 +1003,12 @@ class _Level:
                 shared.mkdir(parents=True, exist_ok=True)
                 path = shared / 'base.sp'
                 simdirs[tag] = shared / 'sim'
-            if self.mode == 'polygon':
+            if self.mode in ('polygon', 'pi'):
                 from .emit import spice
                 nodes_by_net = {}
                 for n, nd in ck.nodes.items():
                     nodes_by_net.setdefault(nd.net, n)
-                title = f'{ctx.ev.name} polygon level, {tag}'
+                title = f'{ctx.ev.name} {self.mode} level, {tag}'
                 nl = _write_if_changed(lambda p: spice.write(ck, p, title=title), path) if not changed \
                     else spice.write(ck, path, title=title)
                 pairs.append((tag, nl, _init_nodes(ctx, nodes_by_net)))
@@ -769,7 +1037,7 @@ def _table(names, old, new, why, show_all):
         ch = f'{100 * (w - o) / o if o else 0:+.2f}%'
         print(f"  {n:34s} {u(o):>14s} {u(w):>14s} {ch:>8s}  {', '.join(why.get(n, []))}")
         rows.append([n, u(o), u(w), ch, ', '.join(why.get(n, []))])
-    print(f'  changed {len(new)} of {len(names)} elements in scope' + ('' if show_all else ' (--all lists the rest)'))
+    print(f'  changed {len(new)} of {len(names)} elements in scope' + ('' if show_all else ' (the page lists the changed ones)'))
     report.table(f'R/C elements changed: {len(new)} of {len(names)} in scope', ['element', 'old', 'new', 'change', 'rule'],
                  rows)
 

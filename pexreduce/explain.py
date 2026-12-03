@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """pexreduce explain: where does a reduced R / C / Cc come from?
 
 For a reduced element: its original DSPF elements (with weights), a layer Pareto, and the original DSPF lines.
@@ -14,15 +16,15 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import config as C, path as P, init as INIT
-from .adapters import xact_dspf, cdl as CDL
+from .adapters import cdl as CDL
 from .reduce import lossless, netblock
-from .sim import spectre
+from . import backends as B
 
 
 class Context:
     def __init__(self, cfg_path, event: Optional[str] = None, tol: Optional[float] = None):
-        spectre.REUSE = True
         self.cfg, evs = C.load(cfg_path)
+        B.use(self.cfg).REUSE = True
         self.ev = next((e for e in evs if e.name == event), evs[0]) if event else evs[0]
         self.tol = tol if tol is not None else float(self.cfg['reduce']['tol'][0])
         inp = self.cfg['input']
@@ -34,7 +36,7 @@ class Context:
             self.red, rep, self.pg = st['red'], st['rep'], st['pg']
             self.state_source = 'loaded'
         else:                                                # rebuild (discovery from its cache + reduction)
-            self.ckt = xact_dspf.read(inp['netlist'])
+            self.ckt = B.read_netlist(self.cfg)
             clean = lossless.cleanup(self.ckt) if self.cfg['reduce']['lossless'] else self.ckt
             self.cinfo = CDL.read(inp['cdl'], inp['top']) if inp.get('cdl') else None
             init_nets, _ = INIT.resolve(self.ckt, self.ev.init, self.ev.supplies) if self.ev.init else ({}, [])
@@ -58,6 +60,31 @@ class Context:
         self._src_lines = None
         from . import report
         report.set_run(self.cfg['output_dir'], self.ev.name)
+
+    # ---------------------------------------------------------------- pi level (built on demand from self.red)
+    @property
+    def pi(self):
+        if getattr(self, '_pi', None) is None:
+            from .reduce import pi as PI
+            self._pi, self.pi_info = PI.for_reduced(self.red, self.sel, self.ev, self.cinfo, self.tog)
+        return self._pi
+
+    def pi_contributors(self, name: str) -> Tuple[str, float, List[Tuple[str, float, str]]]:
+        """a pi element -> (kind, value, [(original element, weight, layer)]) through the reduced elements it was
+        built from (R: the reduced R on the driver -> receiver path; C: the shares of reduced caps it took)"""
+        pi = self.pi
+        e = next((x for x in list(pi.res) + list(pi.caps) if x.name == name), None)
+        if e is None:
+            raise KeyError(f'no pi element {name!r}')
+        kind = 'R' if e in pi.res else ('Cc' if e.coupling else 'C')
+        out: List[Tuple[str, float, str]] = []
+        for red_name, frac in pi.prov.get(name, []):
+            try:
+                _, _, sub = self.contributors(red_name)
+            except KeyError:
+                continue
+            out += [(o, w * frac, lay) for o, w, lay in sub]
+        return kind, e.value, out
 
     # ---------------------------------------------------------------- elements
     def element(self, name: str):
@@ -129,6 +156,65 @@ def net_elements(red, net: str) -> List[str]:
     names += [c.name for c in red.caps if not c.coupling and ok(c.n1)]
     names += [c.name for c in red.caps if c.coupling and (ok(c.n1) or ok(c.n2))]
     return names
+
+
+class PiView:
+    """the pi level seen through the reduced-level interface: explain / whatif code for `reduced` runs unchanged on it
+    (elements, contributors to the original DSPF elements and layers, net elements, drawings)"""
+
+    def __init__(self, ctx):
+        self._ctx = ctx
+        self.red = ctx.pi
+
+    def __getattr__(self, k):
+        return getattr(self._ctx, k)
+
+    def contributors(self, name):
+        return self._ctx.pi_contributors(name)
+
+    def element(self, name):
+        for r in self.red.res:
+            if r.name == name:
+                return 'R', r
+        for c in self.red.caps:
+            if c.name == name:
+                return ('Cc' if c.coupling else 'C'), c
+        return None, None
+
+    def net_elements(self, net):
+        return net_elements(self.red, net)
+
+
+def _pi_summary(ctx, sel_segs, off_path) -> None:
+    """--mode pi: one line per stage (R, C1, C2, Cc, receivers moved), then the reduced-style report follows"""
+    from . import report
+    pi = ctx.pi
+    info = {i['net'].upper(): i for i in ctx.pi_info}
+    rows = []
+    for net, seg in [(s['net'], s) for s in sel_segs] + [(n.upper(), None) for n in off_path]:
+        i = info.get(net.upper(), {})
+        if 'kept' in i:
+            print(f"{net}: kept as reduced ({i['kept']})")
+            continue
+        drv, tgt = i.get('driver'), i.get('target')
+        on = lambda n: (pi.net_of(n) or n).upper() == net.upper()
+        r = next((x for x in pi.res if on(x.n1)), None)
+        c1 = sum(c.value for c in pi.caps if not c.coupling and c.n1 == drv)
+        c2 = sum(c.value for c in pi.caps if not c.coupling and c.n1 == tgt)
+        cc = sum(c.value for c in pi.caps if c.coupling and (on(c.n1) or on(c.n2)))
+        moved = (f"receivers at the receiver end: {', '.join(i.get('to_target') or []) or '-'}; "
+                 f"at the driver end: {', '.join(i.get('to_driver') or []) or '-'}")
+        print(f"pi {'stage ' + str(seg['stage']) + ' ' if seg else ''}{net}: {drv} -- R {r.value:.1f} ohm -- {tgt};  "
+              f"C1 {c1 * 1e15:.3f} fF, C2 {c2 * 1e15:.3f} fF, Cc {cc * 1e15:.3f} fF;  {moved}")
+        rows.append([seg['stage'] if seg else '', net, f'{r.value:.1f} ohm' if r else '', f'{c1 * 1e15:.3f} fF',
+                     f'{c2 * 1e15:.3f} fF', f'{cc * 1e15:.3f} fF', moved])
+    if rows:
+        report.table('Pi level (one C1 - R - C2 per net)', ['stage', 'net', 'R driver -> receiver', 'C1 (driver end)',
+                                                            'C2 (receiver end)', 'Cc', 'receivers'], rows,
+                     f'from reduced tol {ctx.tol}; caps split by position: total C and the Elmore delay to the path '
+                     'receiver are kept')
+        if report.REC is not None:
+            report.REC.headline = '; '.join(f'stage {r[0]}: R {r[2]}, C1 {r[3]}, C2 {r[4]}' for r in rows)
 
 
 def segment_list(red, sel, ev, cinfo, tog) -> List[dict]:
@@ -278,6 +364,11 @@ def main(args) -> int:
                     + (['elements'] if args.element else []))
     if report.REC is not None:
         report.REC.what = what
+    if mode == 'pi':                                     # same report as reduced, on the pi elements
+        _pi_summary(ctx, sel_segs, off_path)
+        ctx = PiView(ctx)
+        for s in sel_segs:
+            s['elements'] = ctx.net_elements(s['net'])
     if mode == 'polygon':
         from . import explain_polygon as EP
         if not sel_segs:
@@ -319,8 +410,11 @@ def main(args) -> int:
                 report.table(f'{title.split(":")[0]}: all {kind} by layer', ['layer', 'value', 'share', 'cum'],
                              [[lay, _unit(kind, w), f'{pc:.1f}%', f'{cum:.1f}%'] for lay, w, pc, cum in rows[:8]])
         if seg is not None:                               # ASCII + SVG of the segment: always
-            od = Path(ctx.cfg['output_dir']) / ctx.ev.name / f'tol{ctx.tol}'
-            draw_segment(ctx, seg, od)
+            od = Path(ctx.cfg['output_dir']) / ctx.ev.name / (f'tol{ctx.tol}' if mode != 'pi' else f'pi_tol{ctx.tol}')
+            try:
+                draw_segment(ctx, seg, od)
+            except Exception as e:
+                print(f'  (segment drawing skipped: {e})')
             if getattr(args, 'canvas', False):            # Analog Canvas document: on request
                 canvas_reduced(ctx, seg, od)
         all_names += names
@@ -328,7 +422,8 @@ def main(args) -> int:
         rows = [stage_summary(ctx, s) for s in sel_segs]
         if report.REC is not None:                       # summary first on the page
             report.REC.blocks.insert(0, ('table', 'Selected stages', STAGE_HEAD, rows, ''))
-            report.REC.headline = '; '.join(f'stage {r[0]}: R max {r[3]} ({r[4]}), Cg {r[5]} ({r[6]})' for r in rows)
+            if mode != 'pi':
+                report.REC.headline = '; '.join(f'stage {r[0]}: R max {r[3]} ({r[4]}), Cg {r[5]} ({r[6]})' for r in rows)
         if len(sel_segs) > 1:
             print('\nsummary of the selected stages:')
             print('  ' + ' | '.join(STAGE_HEAD))
@@ -585,7 +680,7 @@ def whatif(args) -> int:
             print(f'  {n:34s} {u(o):>14s} {u(w):>14s} {100 * (w - o) / o if o else 0:+7.2f}%')
     print(f'  elements of the net unchanged (layer not present): '
           f'{sum(1 for n in names if abs(new.get(n, 0) - old.get(n, 0)) <= 1e-9 * max(abs(old.get(n, 0)), 1e-30))} '
-          f'of {len(names)} (use --all to list them)')
+          f'of {len(names)}')
     print(f'  elements outside the selected net that changed: {len(changed_elsewhere)}')
     if args.sim:
         from . import run as R

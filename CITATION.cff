@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "pexreduce: event-driven reduction of post-layout RC (DSPF) for a critical path"
+authors:
+  - name: "Alex Liu"
+version: "0.2.0"
+date-released: "2026-12-03"
+license: BSD-3-Clause
+repository-code: "https://github.com/quicksea/pexreducer"

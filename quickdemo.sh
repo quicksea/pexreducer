@@ -30,6 +30,9 @@ step() {                  # prints the explanation of the next step (and waits i
 }
 if [ "${1:-}" = "--step" ]; then STEP_MODE=1; fi
 
+step "0. Self-test (about 1 s, no simulator): every module imports, the GUI starts and refuses what it must."
+python3 -m pexreduce selftest
+
 
 # ======================================================================================================
 #  Study 1: WLDEC6 word-line decoder, CLK rise -> WL41 (address 41)

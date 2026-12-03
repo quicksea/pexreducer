@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: BSD-3-Clause · Copyright (c) 2026 Alex Liu -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pexreduce</title>
+<link rel="stylesheet" href="/static/app.css">
+<script>window.PEX_TOKEN = "__TOKEN__"; window.PEX_INIT = __INIT__;</script>
+</head>
+<body>
+<header>
+  <div class="brand" title="__STAMP__">pexreduce <span class="ver">__VERSION__</span></div>
+  <nav id="tabs">
+    <button class="tab on" data-tab="run">Run</button>
+    <button class="tab" data-tab="explain">Explain</button>
+    <button class="tab" data-tab="whatif">What-if</button>
+    <button class="tab" data-tab="prompt">LLM prompt</button>
+  </nav>
+  <div id="jobstate" class="jobstate">no job running</div>
+</header>
+<div class="layout">
+  <aside>
+    <div class="side-h">Run configs <span class="muted" id="rootname"></span></div>
+    <div class="cfg newcfg" id="newcfg"><div class="t">+ New config (paste YAML)</div><div class="s">from an LLM or a copy</div></div>
+    <div id="configs" class="cfglist"><div class="muted pad">loading…</div></div>
+    <div class="side-h">Jobs</div>
+    <div id="jobs" class="joblist"><div class="muted pad">none yet</div></div>
+    <div class="side-h">Trash <span class="muted" style="text-transform:none;font-weight:400">(removed items)</span></div>
+    <div id="trash" class="pad" style="font-size:12px"><span class="muted">empty</span></div>
+    <div class="about">pexreduce __VERSION__<br>&copy; 2026 Alex Liu · BSD-3-Clause</div>
+  </aside>
+  <main id="main">
+    <div id="jobcard" class="card hidden"></div>
+    <section id="tab-run">
+      <div id="cfgcard" class="card"><p class="muted">Pick a run config on the left.</p></div>
+      <div id="results"></div>
+    </section>
+    <section id="tab-explain" class="hidden"></section>
+    <section id="tab-whatif" class="hidden"></section>
+    <section id="tab-prompt" class="hidden"></section>
+  </main>
+</div>
+<script src="/static/app.js"></script>
+<div id="popmenu" class="popmenu hidden"></div>
+</body>
+</html>

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Apply canvas action batches through the Analog Canvas command line (local workspace, no browser, no LLM).
 
 Needs Node.js and analog-canvas/scripts/canvas-local.mjs (path via PEXREDUCE_CANVAS_CLI or the argument).

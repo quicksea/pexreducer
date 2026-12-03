@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Transistor-level documents for a canvas project: one document (tab) per cell instance.
 
 "Generally okay" style on purpose: PMOS row on top, NMOS row below, devices ordered so that devices sharing an

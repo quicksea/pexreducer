@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Intermediate representation (IR) shared by every adapter, transform and emitter.
 
 The IR is format-neutral: adapters (xACT DSPF now; StarRC SPF / HSPICE later) fill it,

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Analog Canvas drawing of a reduced trigger path: stages, net RC blocks, load gates.
 
 Layout (canvas units, 10-unit grid):

@@ -47,8 +47,8 @@ nav{position:fixed;bottom:10px;left:12px;color:#ccc;font-size:13px}
 <section>
 <h1>pexreduce</h1>
 <p style="font-size:24px">Event-driven reduction of post-layout RC (DSPF) for a critical path,<br>with explain, what-if and HTML reports</p>
-<p class="mute" style="margin-top:40px">ASAP7 · Calibre xACT DSPF · CDL · Spectre (BSIM-CMG v107) · deterministic Python, no LLM in the flow</p>
-<p class="mute">Snapshot 2026-12-02 · examples: WLDEC6 (CLK→WL41), DFF chain, latch chain, 2-bit adder tree</p>
+<p class="mute" style="margin-top:40px">ASAP7 · DSPF (Calibre xACT format; the demo files are included, no extractor needed) · CDL · Spectre (BSIM-CMG v107) · deterministic Python, no LLM in the flow</p>
+<p class="mute">v0.2.0 · 2026-12-03 · Alex Liu · BSD 3-Clause · examples: WLDEC6 (CLK→WL41), DFF chain, latch chain, 2-bit adder tree</p>
 <div class="foot">1</div>
 </section>
 
@@ -96,37 +96,43 @@ nav{position:fixed;bottom:10px;left:12px;color:#ccc;font-size:13px}
 </div>
 <div class="flow">
 <div><b>5a Polygon</b>Same-layer series/parallel merge with C split by position. One R per layer shape.</div><div class="arrow">→</div>
-<div><b>5b Reduced (tol)</b>Per net: driver → receiver tree from the resistance matrix, compressed by tol·R<sub>max</sub>.</div><div class="arrow">→</div>
+<div><b>5b Reduced (tol)</b>Per net: driver → receiver tree from the resistance matrix, compressed by tol·R<sub>max</sub>. <b>5c Pi</b>: one C1–R–C2 per net.</div><div class="arrow">→</div>
 <div><b>6 Emit</b>Readable hierarchical netlists, flat netlists, SVG/HTML schematics, provenance, saved state.</div><div class="arrow">→</div>
-<div><b>7 Verify + report</b>Spectre: full / path cut / polygon / reduced, delay + slew errors; HTML report.</div>
+<div><b>7 Verify + report</b>Simulator (Spectre): full DSPF and every level <code>levels:</code> asks for, CDL too; delay + slew errors; HTML report.</div>
 </div>
 <div class="cols">
 <div class="box"><b>explain</b> (0.2–0.5 s, from saved state): per stage / inst / net / element: layer Pareto, original DSPF lines, chain drawing with node names, overview highlight.</div>
-<div class="box"><b>whatif</b> (5–8 s with <code>--sim</code>): R/C layer scale, element set, MOSFET params, R/C subckt insert (parallel / series) at reduced or polygon level; base vs changed sim; per-stage split.</div>
+<div class="box"><b>whatif</b> (5–8 s with <code>sim: true</code>): R/C layer scale, element set, MOSFET params, R/C subckt insert (parallel / series) at the polygon, reduced or pi level; several cases per file (sweeps); base vs changed sim.</div>
+</div>
+<div class="cols" style="margin-top:10px">
+<div class="box"><b>gui</b>: local web app (127.0.0.1) over the same commands: level grid, stage table, clickable waterfall and schematic, what-if editor, LLM prompt builder.</div>
+<div class="box"><b>backends.py</b>: the only place naming the reader (<code>input.format</code>) and the simulator (<code>simulator.backend</code>); a port = one module + one line, checked by <code>selftest --adapter / --sim</code>.</div>
 </div>
 <div class="foot">3</div>
 </section>
 
 <!-- 4 -->
 <section>
-<h2>Package layout (<code>pexreduce/pexreduce/</code>, ~7100 lines)</h2>
+<h2>Package layout (<code>pexreduce/</code>, ~10 000 lines Python + 1 000 JS)</h2>
 <table>
 <tr><th>file</th><th>role</th><th>file</th><th>role</th></tr>
-<tr><td><code>__main__.py</code></td><td>CLI: run, explain, whatif, draw-cdl</td><td><code>run.py</code></td><td>pipeline driver, verification, levels table</td></tr>
+<tr><td><code>__main__.py</code></td><td>CLI: run, check, explain, whatif, gui, selftest, draw-cdl</td><td><code>run.py</code></td><td>pipeline driver, verification, levels table</td></tr>
 <tr><td><code>config.py</code></td><td>YAML defaults, path resolution, bus shorthand, preamble</td><td><code>event.py</code></td><td>Event: trigger, static pins, loads, window</td></tr>
 <tr><td><code>ir.py</code></td><td>Circuit / Net / Node / Res / Cap / Device</td><td><code>pdk.py</code></td><td>PDK profile (layer groups)</td></tr>
 <tr><td><code>adapters/xact_dspf.py</code></td><td>DSPF reader (layer map, bbox, Cg/Cc)</td><td><code>adapters/cdl.py</code></td><td>CDL reader (masters, pins)</td></tr>
 <tr><td><code>path.py</code></td><td>discover, classify (CCC), cut, ties</td><td><code>init.py</code></td><td>nodeset / ic, bistable detection</td></tr>
 <tr><td><code>transform.py</code></td><td>exact structural transforms</td><td><code>reduce/lossless.py</code></td><td>exact cleanup</td></tr>
 <tr><td><code>reduce/polygon.py</code></td><td>polygon level</td><td><code>reduce/netblock.py</code></td><td>reduced level (compact RC blocks)</td></tr>
+<tr><td><code>reduce/pi.py</code></td><td>pi level (one C1–R–C2 per net), provenance</td><td><code>backends.py</code>, <code>portcheck.py</code></td><td>reader / simulator lookup; port acceptance checks</td></tr>
+<tr><td><code>gui/</code> (server, jobs, project, manage, static/)</td><td>local web app; jobs run the CLI; trash, history</td><td><code>selftest.py</code>, <code>_about.py</code></td><td>2 s self-test; version / author stamp</td></tr>
 <tr><td><code>sim/spectre.py</code>, <code>sim/psf.py</code></td><td>Spectre runner, PSF ASCII reader</td><td><code>emit/spice.py</code>, <code>readable.py</code></td><td>HSPICE-syntax flat / hierarchical netlists</td></tr>
 <tr><td><code>emit/svg_schem.py</code></td><td>gate-level SVG/HTML schematics, overview</td><td><code>emit/marks.py</code></td><td>highlight boxes, insert arcs, split marks, node names</td></tr>
 <tr><td><code>emit/canvas_*.py</code></td><td>Analog Canvas export (optional, Node.js)</td><td><code>state.py</code></td><td>saved state (pickle, keyed by inputs + code)</td></tr>
 <tr><td><code>explain.py</code></td><td>reduced-level explain, segments, stage table</td><td><code>explain_polygon.py</code></td><td>polygon-level explain + chain drawing</td></tr>
 <tr><td><code>whatif.py</code></td><td>scopes, rules, MOSFET params, sims, split</td><td><code>insert.py</code></td><td>R/C subckt insertion (parallel / series / split)</td></tr>
-<tr><td><code>report.py</code></td><td>HTML run report, one page per explain/whatif call</td><td></td><td></td></tr>
+<tr><td><code>report.py</code></td><td>HTML run report, one page per explain/whatif call</td><td><code>emit/waves.py</code></td><td>path waterfall + neighbour waveform charts (full DSPF)</td></tr>
 </table>
-<p class="mute">Next to the package: <code>configs/</code> (run configs, <code>whatif/</code> change files, <code>inserts/</code>), <code>profiles/asap7_xact.yaml</code>, <code>docs/</code>, <code>experiments/</code> (ablations, not used by the CLI).</p>
+<p class="mute">Release folder: see the slide "Documents and folders".</p>
 <div class="foot">4</div>
 </section>
 
@@ -134,17 +140,18 @@ nav{position:fixed;bottom:10px;left:12px;color:#ccc;font-size:13px}
 <section>
 <h2>Output layout (<code>runs/&lt;name&gt;/</code>)</h2>
 <pre>runs/&lt;name&gt;/
-  summary.md                               levels × errors (text)
+  summary.md / summary.csv                 levels × errors;  dspf.json: the reference row (counts, path)
   report/index.html                        run report: commands, levels (netlist, sim dir, R/Cg/Cc/MOSFET, errors, times),
                                            schematic links, stage table
   report/explain/index.html                history of explain / whatif calls + what-if comparison
   report/explain/&lt;time&gt;_&lt;kind&gt;_&lt;what&gt;.html  one self-contained page per call (findings tables, drawings, console)
   &lt;event&gt;/
     discover/                              ideal-wire simulation (cached, reused)
-    full/  pathcut/  polygon/  tol0.3/     netlist + Spectre run per level
+    full/  pathcut/  polygon/  tol0.3/  pi/  cdl/   netlist + simulation per level
     tol0.3/*_tol0.3.sp                     readable reduced netlist (hierarchical, annotated)
     tol0.3/schematic/index.html            reduced gate-level schematic, nets tagged [sK]
     schematic_prelayout/                   CDL drawing
+    waves/waterfall.svg  neighbours.svg    path waterfall, coupled moving nets (shown in the run report)
     state/tol0.3.pkl                       saved state for explain / whatif
     explain/overview_stage&lt;K&gt;.svg          highlighted overview
     whatif/&lt;time&gt;_&lt;mode&gt;_&lt;net&gt;/            overview.svg, detail_stage&lt;K&gt;_&lt;mode&gt;.svg, insert_INS&lt;k&gt;.svg, netlists, sims</pre>
@@ -358,13 +365,73 @@ C′ = Σ<sub>e</sub> c<sub>e</sub> s<sub>e</sub></div>
 <li>C: exact (linear).</li>
 <li>R: first-order exact, since ∂R<sub>jj</sub>/∂R<sub>e</sub> = I<sub>e</sub><sup>2</sup> ⇒ ΔR<sub>jj</sub> ≈ Σ share<sub>e</sub>(s<sub>e</sub> − 1). Exact for series shapes and uniform scaling.</li>
 <li>Polygon level: shapes are series/parallel of originals of one layer → layer scaling is exact.</li>
-<li><code>--exact</code>: re-reduce from the scaled DSPF (topology may change).</li>
+<li><code>exact: true</code>: re-reduce from the scaled DSPF (topology may change).</li>
 </ul>
 <h3>Inserts</h3>
 <p>The subckt (.sp or CDL, R and C only) is flattened to R/C elements (prefix INS<i>k</i>) and added between existing nodes (parallel), at an element end, or by splitting a node (series). No approximation is added.</p>
 </div>
 </div>
 <div class="foot">12</div>
+</section>
+
+<!-- pi -->
+<section>
+<h2>Math 7 · pi level: one C1–R–C2 per net</h2>
+<div class="cols">
+<div>
+<h3>Construction (from the reduced level, per net)</h3>
+<ul>
+<li>Tree of R from the driver node D (the reduced level writes one). Target T = the path receiver pin (or the output port); a net off the path: the farthest node.</li>
+<li><b>R</b> = R(D→T): the DC resistance of the tree path, exact.</li>
+<li>Each cap at node n: R<sub>s</sub>(n) = resistance that n's path to D <i>shares</i> with the D→T path; f<sub>n</sub> = R<sub>s</sub>/R. (1−f)·C goes to D (C1), f·C to T (C2).</li>
+<li>Coupling caps: each end split the same way; both ends on one node → dropped; parallel caps summed.</li>
+<li>Receivers on other nodes move to the nearer end (f ≥ 0.5 → T). Nets with a loop or a port inside stay as reduced.</li>
+<li>Provenance: R<sub>pi</sub> = the reduced R on D→T (weight 1); C1, C2 = fractions (1−f), f of each reduced cap → original DSPF elements and layers, so explain and what-if work as on the reduced level.</li>
+</ul>
+</div>
+<div>
+<h3>What is kept exactly</h3>
+<div class="eq">C1 + C2 = Σ<sub>n</sub> C<sub>n</sub> &nbsp;(total C the driver sees)<br>
+τ<sub>T</sub><sup>tree</sup> = Σ<sub>n</sub> R<sub>s</sub>(n)·C<sub>n</sub> = R · Σ<sub>n</sub> f<sub>n</sub>C<sub>n</sub> = R·C2 = τ<sub>T</sub><sup>pi</sup></div>
+<p>Total C and the Elmore delay to the path receiver are the same as in the reduced netlist.</p>
+<h3>What is not kept</h3>
+<ul>
+<li>Delay to off-path receivers (they see the waveform of D or T).</li>
+<li>Higher moments (slew shape along a long wire) and where on the net a coupling sits.</li>
+</ul>
+<h3>Result (informational, never fails a run)</h3>
+<p>Worst error vs full DSPF: WLDEC6 0.34 %, DFF ×4 0.97 %, adder tree 0.58 % (R count 9 / 35 / 33).</p>
+</div>
+</div>
+<div class="foot">13</div>
+</section>
+
+<!-- levels + stress -->
+<section>
+<h2>Levels, the CDL, and what the wiring costs</h2>
+<div class="cols" style="grid-template-columns:1fr 1.25fr">
+<div>
+<table>
+<tr><th>level</th><th>netlist</th><th>simulated by default</th></tr>
+<tr><td>DSPF (full)</td><td>input</td><td>yes: the reference</td></tr>
+<tr><td>path cut</td><td>optional</td><td>no (new configs)</td></tr>
+<tr><td>polygon</td><td>optional</td><td>yes</td></tr>
+<tr><td>reduced (tol)</td><td>always</td><td>yes</td></tr>
+<tr><td>pi</td><td>optional</td><td>yes (info)</td></tr>
+<tr><td>CDL</td><td>input, as is</td><td>no (info)</td></tr>
+</table>
+<p style="font-size:15px">YAML <code>levels: {pi: {netlist: true, sim: true}, ...}</code>; one call: <code>run --sim dspf,pi,cdl --netlists pi</code>; GUI: the level grid. Comparing needs the DSPF simulation.</p>
+<h3>Stress test (0.5 V, 0 °C)</h3>
+<ul style="font-size:15px">
+<li>pi with R = 0 and C = 0 equals the CDL: +0.11 / 0.00 / −0.82 %. The full DSPF with R = C = 0 equals the CDL exactly: the devices are identical.</li>
+<li>Removing R changes delay by only 0.4–2.7 %; removing C by 50–58 %. Here the wire delay is the C, which pi keeps exactly; that is why one C1–R–C2 is within 1 %.</li>
+<li>Adder −0.82 %: 88 of 264 transistors sit on quiet nets off the path and are not in the reduced / pi netlist.</li>
+</ul>
+</div>
+<div><p class="mute" style="font-size:14px;margin:0">Delay change vs the full DSPF (first output)</p>
+<svg viewBox="0 0 600 344" width="600" height="344" role="img" aria-label="Delay change versus full DSPF for pi, pi with zero R, pi with zero R and C, and CDL, three designs" xmlns="http://www.w3.org/2000/svg"><style>.cat{font:600 13px Segoe UI,Helvetica,Arial,sans-serif;fill:#191919}.val{font:12px Segoe UI,Helvetica,Arial,sans-serif;fill:#191919}.leg{font:13px Segoe UI,Helvetica,Arial,sans-serif;fill:#191919}.ax{font:11px Segoe UI,Helvetica,Arial,sans-serif;fill:#666666}.grid{stroke:#e3e3e3;stroke-width:1}.zero{stroke:#666666;stroke-width:1.2}</style><rect x="10" y="14" width="12" height="12" rx="2" fill="#257de0"/><text x="28" y="24.5" class="leg">WLDEC6 (WL41)</text><rect x="185" y="14" width="12" height="12" rx="2" fill="#f47230"/><text x="203" y="24.5" class="leg">DFF ×4 (OUT0)</text><rect x="360" y="14" width="12" height="12" rx="2" fill="#00b894"/><text x="378" y="24.5" class="leg">adder tree (Z0)</text><line x1="272.1" x2="272.1" y1="48" y2="308" class="grid"/><text x="272.1" y="322" class="ax" text-anchor="middle">-60 %</text><line x1="360.7" x2="360.7" y1="48" y2="308" class="grid"/><text x="360.7" y="322" class="ax" text-anchor="middle">-40 %</text><line x1="449.3" x2="449.3" y1="48" y2="308" class="grid"/><text x="449.3" y="322" class="ax" text-anchor="middle">-20 %</text><line x1="537.9" x2="537.9" y1="48" y2="308" class="zero"/><text x="537.9" y="322" class="ax" text-anchor="middle">0 %</text><text x="10" y="79" class="cat">pi (C1-R-C2)</text><rect x="536.4" y="58" width="1.5" height="13" rx="3" fill="#257de0"><title>WLDEC6 (WL41), pi (C1-R-C2): -0.34 % delay vs full DSPF</title></rect><text x="532.4" y="68.5" class="val" text-anchor="end">-0.34 %</text><rect x="537.9" y="73" width="1.5" height="13" rx="3" fill="#f47230"><title>DFF ×4 (OUT0), pi (C1-R-C2): +0.32 % delay vs full DSPF</title></rect><text x="543.3" y="83.5" class="val" text-anchor="start">+0.32 %</text><rect x="535.3" y="88" width="2.5" height="13" rx="3" fill="#00b894"><title>adder tree (Z0), pi (C1-R-C2): -0.57 % delay vs full DSPF</title></rect><text x="531.3" y="98.5" class="val" text-anchor="end">-0.57 %</text><text x="10" y="146" class="cat">pi, R = 0</text><rect x="526.1" y="125" width="11.7" height="13" rx="3" fill="#257de0"><title>WLDEC6 (WL41), pi, R = 0: -2.65 % delay vs full DSPF</title></rect><text x="522.1" y="135.5" class="val" text-anchor="end">-2.65 %</text><rect x="536.3" y="140" width="1.5" height="13" rx="3" fill="#f47230"><title>DFF ×4 (OUT0), pi, R = 0: -0.35 % delay vs full DSPF</title></rect><text x="532.3" y="150.5" class="val" text-anchor="end">-0.35 %</text><rect x="532.2" y="155" width="5.7" height="13" rx="3" fill="#00b894"><title>adder tree (Z0), pi, R = 0: -1.28 % delay vs full DSPF</title></rect><text x="528.2" y="165.5" class="val" text-anchor="end">-1.28 %</text><text x="10" y="213" class="cat">pi, R = 0 and C = 0</text><rect x="280.1" y="192" width="257.8" height="13" rx="3" fill="#257de0"><title>WLDEC6 (WL41), pi, R = 0 and C = 0: -58.21 % delay vs full DSPF</title></rect><text x="276.1" y="202.5" class="val" text-anchor="end">-58.21 %</text><rect x="310.7" y="207" width="227.1" height="13" rx="3" fill="#f47230"><title>DFF ×4 (OUT0), pi, R = 0 and C = 0: -51.29 % delay vs full DSPF</title></rect><text x="306.7" y="217.5" class="val" text-anchor="end">-51.29 %</text><rect x="307.0" y="222" width="230.8" height="13" rx="3" fill="#00b894"><title>adder tree (Z0), pi, R = 0 and C = 0: -52.12 % delay vs full DSPF</title></rect><text x="303.0" y="232.5" class="val" text-anchor="end">-52.12 %</text><text x="10" y="280" class="cat">CDL (no parasitics)</text><rect x="279.9" y="259" width="258.0" height="13" rx="3" fill="#257de0"><title>WLDEC6 (WL41), CDL (no parasitics): -58.25 % delay vs full DSPF</title></rect><text x="275.9" y="269.5" class="val" text-anchor="end">-58.25 %</text><rect x="310.7" y="274" width="227.1" height="13" rx="3" fill="#f47230"><title>DFF ×4 (OUT0), CDL (no parasitics): -51.29 % delay vs full DSPF</title></rect><text x="306.7" y="284.5" class="val" text-anchor="end">-51.29 %</text><rect x="308.8" y="289" width="229.0" height="13" rx="3" fill="#00b894"><title>adder tree (Z0), CDL (no parasitics): -51.72 % delay vs full DSPF</title></rect><text x="304.8" y="299.5" class="val" text-anchor="end">-51.72 %</text></svg></div>
+</div>
+<div class="foot">14</div>
 </section>
 
 <!-- 13 -->
@@ -379,56 +446,104 @@ worst = max<sub>k</sub> |err<sub>k</sub>| ≤ target (5 %) ⇒ PASS</div>
 <ul>
 <li>DFF parallel insert: polygon +1.05 % vs full DSPF +1.06 %.</li>
 <li>WLDEC6 NMOS IDS0MULT: reduced +2.54 % vs full +2.66 %.</li>
-<li><code>--each</code> sum of stages ≈ all together (WLDEC6 +6.50 / +6.54 %).</li>
+<li><code>each: true</code>: sum of stages ≈ all together (WLDEC6 +6.50 / +6.54 %).</li>
 </ul>
+<h3>Waveform charts in the run report</h3>
+<p><b>Waterfall:</b> every path net's full-DSPF waveform, sorted by its 50 % crossing; step from the input that
+switched it; the critical chain to the slowest output in bold (WLDEC6: stage 3 RDN1→RDEC_CLK1 = 67 ps, the
+largest step). <b>Neighbours:</b> coupled nets that move during a path net's edge, with Cc, kept / grounded and
+k = 1 − ΔV<sub>aggr</sub>/ΔV<sub>victim</sub> for information.</p>
 </div>
 <div>
 <table>
 <tr><th>example</th><th>level</th><th>R</th><th>C</th><th>Cc</th><th>worst err</th></tr>
-<tr><td rowspan="3">WLDEC6 A41</td><td>path cut</td><td>2090</td><td>4029</td><td>842</td><td>0.385 %</td></tr>
+<tr><td rowspan="4">WLDEC6 A41</td><td>path cut</td><td>2090</td><td>4029</td><td>842</td><td>0.385 %</td></tr>
 <tr><td>polygon</td><td>1221</td><td>861</td><td>1055</td><td>0.387 %</td></tr>
 <tr><td>tol 0.3</td><td>31</td><td>94</td><td>43</td><td>0.441 %</td></tr>
-<tr><td rowspan="3">DFF ×4</td><td>path cut</td><td>1368</td><td>897</td><td>1505</td><td>0.002 %</td></tr>
+<tr><td>pi (info)</td><td>9</td><td>72</td><td>61</td><td>0.339 %</td></tr>
+<tr><td rowspan="4">DFF ×4</td><td>path cut</td><td>1368</td><td>897</td><td>1505</td><td>0.002 %</td></tr>
 <tr><td>polygon</td><td>864</td><td>599</td><td>1863</td><td>0.002 %</td></tr>
 <tr><td>tol 0.3</td><td>39</td><td>98</td><td>106</td><td>1.125 %</td></tr>
-<tr><td rowspan="3">adder tree</td><td>path cut</td><td>1552</td><td>2235</td><td>1419</td><td>0.614 %</td></tr>
+<tr><td>pi (info)</td><td>35</td><td>94</td><td>106</td><td>0.972 %</td></tr>
+<tr><td rowspan="4">adder tree</td><td>path cut</td><td>1552</td><td>2235</td><td>1419</td><td>0.614 %</td></tr>
 <tr><td>polygon</td><td>967</td><td>696</td><td>1698</td><td>0.614 %</td></tr>
 <tr><td>tol 0.3</td><td>42</td><td>124</td><td>109</td><td>0.537 %</td></tr>
+<tr><td>pi (info)</td><td>33</td><td>115</td><td>146</td><td>0.575 %</td></tr>
 <tr><td>latch ×4</td><td>pc / poly / 0.3</td><td>1071 / 664 / 30</td><td>767 / 472 / 73</td><td>1018 / 1279 / 100</td><td>0.217 / 0.216 / 0.462 %</td></tr>
 </table>
-<p class="mute">Run time: 15–46 s per example (Spectre dominated). explain 0.2–0.5 s; whatif --sim 5–8 s (simulations in parallel, base cached).</p>
+<p class="mute">CDL (no parasitics, info): −58 / −51 / −52 % delay. Run time: 15–46 s per example (Spectre dominated). explain 0.2–0.5 s; whatif with sim 5–8 s (simulations in parallel, base cached).</p>
 </div>
 </div>
-<div class="foot">13</div>
+<div class="foot">15</div>
 </section>
 
 <!-- 14 -->
 <section>
-<h2>User guide (short)</h2>
-<div class="cols">
+<h2>Documents and folders (release)</h2>
+<div class="cols" style="grid-template-columns:1.35fr 1fr">
 <div>
-<h3>1 · Run</h3>
-<pre>python3 -m pexreduce run configs/my.yaml
+<table style="font-size:13.5px">
+<tr><th>document</th><th>for</th><th>what</th></tr>
+<tr><td><code>README.md</code></td><td>everyone</td><td>start here: GUI first, demo, requirements</td></tr>
+<tr><td><code>pexreduce_quickdemo_tutorial.html</code></td><td>people</td><td>the three demo studies step by step, physics checks</td></tr>
+<tr><td><code>docs/pexreduce_gui_deck.html</code></td><td>people</td><td>GUI walkthrough and usage guide (screenshots)</td></tr>
+<tr><td><code>docs/pexreduce_deck.html</code></td><td>people</td><td>this deck: architecture, algorithm, caveats</td></tr>
+<tr><td><code>docs/CLI_GUIDE.md</code></td><td>scripts, LLM</td><td>commands, config / <code>levels:</code> / change-file keys, outputs</td></tr>
+<tr><td><code>demo_new_case.sh</code></td><td>LLM, new install</td><td>creates a case from zero: write, check, run, explain, what-if, sweep</td></tr>
+<tr><td><code>docs/OFFLINE_LLM_GUIDE.md</code></td><td>offline LLM</td><td>rules and prompts for configs and change files</td></tr>
+<tr><td><code>docs/PORT_HANDOFF.md</code></td><td>offline LLM</td><td>NanoSpice / Glory port: contract, self-test ladder, sample files</td></tr>
+<tr><td><code>docs/EVENT_AND_COUPLING.md</code></td><td>users, devs</td><td>what an event is; what happens to each coupling cap</td></tr>
+<tr><td><code>docs/HANDOFF.md</code></td><td>next developer</td><td>rules, layout, regression numbers, open work</td></tr>
+</table>
+<p class="mute" style="font-size:14px">HTML with charts and screenshots for people; Markdown for scripts and LLMs.</p>
+</div>
+<pre style="font-size:12.5px">pexreduce release/
+  pexreduce/            the package (gui/ = web app)
+  configs/              3 demo run configs
+    profiles/           PDK profiles (+ pdk_template.yaml)
+    whatif/             change files per study, inserts/
+  inputs/               demo DSPF + CDL (no extractor needed)
+  models/               ASAP7 7nm_TT.pm
+  docs/                 decks and guides (left)
+  quickdemo.sh          27 checks + tutorial rebuild
+  quickdemo_check.py, quickdemo_expected.yaml,
+  quickdemo_tutorial.py
+  demo_new_case.sh      a new case from zero
+  README.md  LICENSE  CITATION.cff  pyproject.toml
+created by the tool (git-ignored):
+  runs/&lt;name&gt;/         results (slide 5)
+  demo_case/            demo_new_case.sh output
+  trash/  cmd.log       GUI: removed items, command log</pre>
+</div>
+<div class="foot">16</div>
+</section>
+
+<section>
+<h2>User guide (short)</h2>
+<div class="cols" style="grid-template-columns:minmax(0,1.45fr) minmax(0,1fr)">
+<div>
+<div class="box" style="margin-bottom:8px"><b>Most users: the GUI.</b> <code>python3 -m pexreduce gui</code> → http://127.0.0.1:8765/ · <code>docs/pexreduce_gui_deck.html</code>. Below: the command line.</div>
+<h3>1 · Check, run</h3>
+<pre style="font-size:12.5px">python3 -m pexreduce check configs/my.yaml
+python3 -m pexreduce run configs/my.yaml
 # → runs/&lt;name&gt;/report/index.html</pre>
 <h3>2 · Find the stage</h3>
-<pre>python3 -m pexreduce explain configs/my.yaml            # stage list
+<pre style="font-size:12.5px">python3 -m pexreduce explain configs/my.yaml            # stage list
 python3 -m pexreduce explain configs/my.yaml --stage 3
-python3 -m pexreduce explain configs/my.yaml --stage 3 --mode polygon</pre>
+python3 -m pexreduce explain configs/my.yaml --stage 3 --mode polygon   # or pi</pre>
 <p>The polygon drawing shows node names (blue) and shape names; use them in what-ifs.</p>
 <h3>3 · Ask what-if</h3>
-<pre>python3 -m pexreduce whatif configs/my.yaml --stage 3 --scale M4.R=0.7 --sim
-python3 -m pexreduce whatif configs/my.yaml --stage 3 --dev NF=*2 --sim
+<pre style="font-size:12px"># my_change.yaml: mode: reduced, scope: {stage: 3}, scale: {M4.R: 0.7}, sim: true
+python3 -m pexreduce whatif configs/my.yaml --changes my_change.yaml --check
 python3 -m pexreduce whatif configs/my.yaml --changes my_change.yaml</pre>
 <p>Every call writes an HTML page: <code>runs/&lt;name&gt;/report/explain/index.html</code>.</p>
-<div class="box" style="margin-top:10px"><b>New user? Start with the tutorial.</b> <code>pexreduce_quickdemo_tutorial.html</code>
-(release root) walks through the three demo studies. For each step it shows what it runs and means, what to look at,
-what gets changed, and a physics check. <code>./quickdemo.sh --step</code> runs the same steps yourself and rebuilds the page.</div>
+<div class="box" style="margin-top:8px"><b>New user?</b> <code>pexreduce_quickdemo_tutorial.html</code>: the demo studies step by step; <code>./quickdemo.sh --step</code> runs them.</div>
 </div>
 <div>
 <h3>Minimal config</h3>
-<pre>name: my_run
+<pre style="font-size:12px">name: my_run
 input:
-  netlist: path/to/design.dspf      # Calibre xACT
+  netlist: path/to/design.dspf      # xACT format
   top: TOPCELL
   cdl: path/to/design.cdl
   pdk_profile: ../profiles/asap7_xact.yaml
@@ -445,10 +560,11 @@ events:
 loads:
   file: loads.sp
   map: {"WL*": WLPI}
+levels: {cdl: {sim: true}}          # others: defaults
 output_dir: ../runs/{name}</pre>
 </div>
 </div>
-<div class="foot">14</div>
+<div class="foot">17</div>
 </section>
 
 <!-- 15 -->
@@ -456,23 +572,24 @@ output_dir: ../runs/{name}</pre>
 <h2>Reference · commands</h2>
 <table>
 <tr><th>command</th><th>options</th></tr>
-<tr><td><code>run CONFIG</code></td><td><code>--tol 0.3 [0.1 ..]</code> tolerance sweep · <code>--events A41 ..</code> · <code>--no-verify</code> netlists only · <code>--jobs N</code> parallel sims</td></tr>
-<tr><td><code>explain CONFIG</code></td><td><code>--list</code> (default) · <code>--stage K..</code> · <code>--inst I..</code> · <code>--net N..</code> · <code>--element E..</code> · <code>--mode reduced|polygon</code> · <code>--lines FILE</code> (DSPF lines) · <code>--event</code> · <code>--tol</code> · <code>--canvas</code> · <code>--no-page</code></td></tr>
-<tr><td><code>whatif CONFIG</code></td><td><b>scope</b> <code>--stage K..</code> <code>--inst I..</code> <code>--net N..</code> <code>--scope path</code> · <b>level</b> <code>--mode reduced|polygon</code><br>
-<b>R/C</b> <code>--scale M4.R=0.8 M3.C=1.2</code> · <code>--element E..</code> (scale inside these elements) · <code>--set NAME=V NAME*F</code><br>
-<b>MOSFET</b> <code>--dev [PATTERN.]PARAM=V|*F|+D</code>, PARAM ∈ NFIN NF M DELVTRAND IDS0MULT U0MULT · <code>--dev-type nmos|pmos</code> · <code>--dev-out</code> (devices on the output net)<br>
-<b>insert</b> <code>--insert F[:SUB]@N1,N2</code> (parallel) · <code>--insert-series F[:SUB]@ELEM[#END]</code><br>
-<b>file</b> <code>--changes FILE.yaml</code> · <b>sim</b> <code>--sim</code> <code>--each</code> (split per stage / insert) <code>--full</code> (full-DSPF check, slow, off) · <code>--exact</code> · <code>--all</code> · <code>--no-page</code></td></tr>
-<tr><td><code>draw-cdl CDL --top T</code></td><td><code>--trigger PIN</code> · <code>--static PIN=0 ..</code> · <code>--out DIR</code> · <code>--level gate|transistor</code> · <code>--canvas [--svg-only] [--version V]</code></td></tr>
+<tr><td><code>check CONFIG</code></td><td>YAML, loader, referenced files, unknown keys; exit 1 if refused / not runnable</td></tr>
+<tr><td><code>run CONFIG</code></td><td><code>--events A41 ..</code> · <code>--sim dspf,polygon,reduced,pi,cdl|none</code> · <code>--netlists pathcut,polygon,pi</code> (override <code>levels:</code>) · <code>--no-verify</code> = <code>--sim none</code></td></tr>
+<tr><td><code>explain CONFIG</code></td><td><code>--list</code> (default) · <code>--stage K..</code> · <code>--inst I..</code> · <code>--net N..</code> · <code>--element E..</code> · <code>--mode polygon|reduced|pi</code> · <code>--lines FILE</code> (DSPF lines) · <code>--event</code> · <code>--tol</code> · <code>--no-page</code></td></tr>
+<tr><td><code>whatif CONFIG</code></td><td><code>--changes FILE.yaml</code> (required: everything about the change, slide 20) · <code>--check</code> what would change, no simulation · <code>--no-page</code></td></tr>
+<tr><td><code>draw-cdl CDL --top T</code></td><td><code>--trigger PIN</code> · <code>--static PIN=0 ..</code> · <code>--out DIR</code> · <code>--level gate|transistor</code></td></tr>
+<tr><td><code>selftest</code></td><td>2 s, no simulator · port checks: <code>--adapter FILE [--format F]</code> · <code>--sim BACKEND [--models F]</code></td></tr>
+<tr><td><code>gui</code></td><td><code>--port 8765</code> · <code>--root DIR</code> · <code>--no-browser</code> · local web app (127.0.0.1) over the commands above</td></tr>
+<tr><td colspan="2" class="muted">Rule: YAML describes the experiment (run config, change file); the command line only picks what to do in this call.
+Tolerance, parallel simulations: <code>reduce.tol</code>, <code>simulator.jobs</code> in the run config.</td></tr>
 </table>
 <h3>Names</h3>
 <ul>
 <li><b>stage K</b> = output net of the K-th path cell (0 = trigger net) · <b>inst I</b> = net(s) I drives; for MOSFET rules all devices of I.</li>
-<li>Reduced nodes: <code>NET:drv</code>, <code>NET:INST</code>; polygon nodes: <code>NET:123</code>, <code>INST/MM0:g</code>; aliases <code>NET:drv</code>, <code>INST.PIN</code>, <code>0</code>.</li>
+<li>Pi elements: <code>R_NET_pi</code>, <code>C_NET_drv_pi</code>, <code>C_NET_rx_pi</code>, <code>Cc_A__B</code>. Reduced nodes: <code>NET:drv</code>, <code>NET:INST</code>; polygon nodes: <code>NET:123</code>, <code>INST/MM0:g</code>; aliases <code>NET:drv</code>, <code>INST.PIN</code>, <code>0</code>.</li>
 <li>Devices: <code>XOB1/MM0@2</code> (instance / device @ finger index, as on the transistor page).</li>
 <li>DELVTRAND &gt; 0 lowers |V<sub>t</sub>| for N and P in ASAP7 BSIM-CMG v107 (Vt −30 mV = <code>+0.03</code>). Unknown parameter names are refused (Spectre would only warn).</li>
 </ul>
-<div class="foot">15</div>
+<div class="foot">18</div>
 </section>
 
 <!-- 16 -->
@@ -482,7 +599,7 @@ output_dir: ../runs/{name}</pre>
 <pre>name: run
 input: {netlist, format: xact-dspf, top, cdl, pdk_profile}
 simulator:
-  backend: spectre
+  backend: spectre      path: (PEXREDUCE_SPECTRE / PATH)
   includes: []          temp: 25    jobs: 4
   tran: {maxstep: 2p, errpreset: conservative}
 supplies: {VDD: 0.7, VSS: 0}
@@ -490,12 +607,16 @@ trigger: {pin, edge: rise|fall, t: 1n, tr: 20p}
 window: 1n
 static: {PIN: 0|1, "A[5:0]": "101001"}
 events: [{name, set: {...}, preamble: {...}, init: {...}}]
-preamble: {PIN: [[0, 0], [200p, 1], ...]}   # steps before trigger
+preamble: {PIN: [[0, 0], [200p, 1], ...]}   # steps; all ≤ t − settle_window
 init: {mode: nodeset|ic, nets: {NET: 0|1},
        bistable: {auto: true, side_of: "BL*", data: 1}}
 loads: {file: loads.sp, map: {"WL*": WLPI}}   # subckt (pin, far, gnd)
 outputs: auto | [PINS]
-output_dir: runs/{name}</pre>
+output_dir: runs/{name}
+levels:                 # netlist / sim per level
+  dspf: {sim: true}      pathcut: {netlist, sim}
+  polygon: {netlist, sim}   reduced: {sim, tol}
+  pi: {netlist, sim}     cdl: {sim: false}</pre>
 <pre>reduce:
   lossless: true
   tol: [0.3]             # list = sweep
@@ -514,18 +635,19 @@ verify:
     - {type: slew, at: pin, lo: 0.1, hi: 0.9}
 emit:
   readable: true   flat: false
-  pathcut: true    polygon: true
+  # pathcut / polygon / pi, verify.enable: older configs
+  # without levels: only
   schematic: {enable: true, level: gate, prelayout: true}
   canvas: {enable: false, ...}     # Analog Canvas</pre>
 </div>
-<div class="foot">16</div>
+<div class="foot">19</div>
 </section>
 
 <!-- 17 -->
 <section>
-<h2>Reference · what-if change file (<code>--changes</code>)</h2>
+<h2>Reference · what-if change file (<code>--changes</code>, the only input)</h2>
 <div class="cols">
-<pre>mode: polygon                    # reduced | polygon
+<pre>mode: polygon                    # polygon | reduced | pi
 scope: {stages: [2, 3], insts: [XRB1]}   # or {path: true}
 scale:
   - {layers: {M4.R: 0.8, M3.C: 1.2}}
@@ -538,22 +660,35 @@ devices:
      set: {DELVTRAND: "+0.02"}}
   - {match: "XOB1/MM0@2", set: {NFIN: 3}}
 insert:
+  - between: ["RDEC_CLK1:247", "RDEC_CLK1:344"]
+    netlist: |                     # inline R/C subckt (preferred)
+      .subckt pi200 a b
+      R1 a b 200
+      C1 a 0 2.5f
+      C2 b 0 2.5f
+      .ends
   - {file: pi.sp, between: ["RDEC_CLK1:247", "RDEC_CLK1:249"]}
   - {file: ser.sp, subckt: ser500,
      series: {element: R_WS1_V1_0, end: 2}}
   - {file: ser.sp, series: {node: "QN1:62",
      move: [R_QN1_Gate_1_0]}}           # split a node
-sim: true
-each: false
-full: false</pre>
+sim: true                        # --check turns it off for one call
+each: false                      # also each scope unit alone
+full: false                      # MOSFET / insert: full DSPF too (slow)
+event: A41                       # default: the first event
+tol: 0.3                         # default: the config's tol
+exact: false                     # scale on one net: re-reduce instead</pre>
 <div>
 <h3>Rules</h3>
 <ul>
+<li>Unknown keys and wrong shapes are refused with a one-line reason (an LLM-written file fails loudly).</li>
+<li>Short form <code>scale: {M4.R: 0.8, M4.C: 1.2}</code> = one rule with the file's scope.</li>
+<li>Start the file with <code># file: short_name</code> and <code># question:</code> (the GUI fills its name box from them).</li>
 <li>Every rule may carry its own <code>scope</code>; nothing outside the declared scopes changes (the output checks it).</li>
 <li>Values: <code>V</code> absolute, <code>*F</code> factor, <code>+D</code> added.</li>
 <li>NFIN / NF / M resize the device; its extracted parasitics stay as drawn (reported as an approximation).</li>
 <li>Inserts at the reduced level: driver and receiver-pin nodes only. At the polygon level: any node or shape.</li>
-<li>Insert file: plain R and C only; ports in subckt order; series: port 1 to the element side.</li>
+<li>Insert subckt (inline <code>netlist:</code> or <code>file:</code>): plain R and C only; ports in subckt order; series: port 1 to the element side; <code>values:</code> overrides element values.</li>
 </ul>
 <h3>Output of a what-if</h3>
 <ul>
@@ -564,27 +699,29 @@ full: false</pre>
 </ul>
 </div>
 </div>
-<div class="foot">17</div>
+<div class="foot">20</div>
 </section>
 
 <!-- 18 -->
 <section>
 <h2>Known issues</h2>
-<table>
+<table style="font-size:13px">
 <tr><th>area</th><th>issue</th><th>impact / workaround</th></tr>
-<tr><td>inputs</td><td>Only Calibre xACT DSPF and Spectre are supported.</td><td>see future plan 1</td></tr>
-<tr><td>reduced level</td><td>Driver terminals (all fingers) and a receiver's gate terminals are merged into one node.</td><td>small R between fingers is shorted; visible in polygon level</td></tr>
-<tr><td>reduced level</td><td>Toggling↔toggling coupling lumped to one Cc per net pair at one position.</td><td>DFF tol 0.3: 1.13 % worst (highest of the four)</td></tr>
-<tr><td>reduced level</td><td>Inserts only at driver / receiver-pin nodes.</td><td>use <code>--mode polygon</code></td></tr>
-<tr><td>what-if</td><td>NFIN / NF / M keep the old parasitics; DELVTRAND sign is PDK-specific.</td><td>reported in the output; check the sign for a new PDK</td></tr>
-<tr><td>what-if</td><td><code>--full</code> only for MOSFET changes and inserts (no R/C value changes).</td><td>off by default</td></tr>
+<tr><td>inputs</td><td>Readers: xACT-format DSPF; simulator: Spectre. No extractor is run (DSPF files are given).</td><td>port = one module in <code>backends.py</code>, checked by <code>selftest --adapter / --sim</code> (docs/PORT_HANDOFF.md)</td></tr>
+<tr><td>reduced / pi</td><td>Transistors on quiet nets off the path are not kept (only path + load gates).</td><td>adder tree: 88 of 264; worth 0.8 % with R = C = 0, inside the level error with RC</td></tr>
+<tr><td>pi level</td><td>Off-path receivers see the driver or receiver-end waveform; nets with loops / inner ports stay reduced.</td><td>info only; use reduced / polygon for those receivers</td></tr>
+<tr><td>CDL level</td><td>Simulated as it is (never rewritten); port names matched case-insensitively; init nets mapped to CDL names untested.</td><td>info only</td></tr>
+<tr><td>reduced level</td><td>Driver fingers and a receiver's gate terminals merged into one node; toggling↔toggling coupling lumped to one Cc per net pair; inserts only at driver / receiver-pin nodes.</td><td>small R between fingers shorted; DFF tol 0.3: 1.13 % worst; for inserts use <code>--mode polygon</code></td></tr>
+<tr><td>what-if</td><td>NFIN / NF / M keep the old parasitics; DELVTRAND sign and parameter names are PDK-specific.</td><td>reported; <code>device_params</code> / <code>layer_names</code> maps in the PDK profile</td></tr>
+<tr><td>what-if</td><td><code>full: true</code> only for MOSFET changes and inserts (no R/C value changes).</td><td>off by default</td></tr>
 <tr><td>cells</td><td>Transmission gates inside a cell are not separately selectable; stage = channel-connected component.</td><td>select by <code>--inst</code> / device pattern</td></tr>
-<tr><td>schematics</td><td>Transistor-level pages connect by labels; hard to read.</td><td>future plan 3</td></tr>
+<tr><td>schematics</td><td>Transistor-level pages connect by labels.</td><td>future plan 3</td></tr>
 <tr><td>Analog Canvas</td><td>Needs Node.js + repo copy; polygon-level canvas refused by the router; some overlaps remain.</td><td>SVG/HTML always written; future plan 4</td></tr>
 <tr><td>state cache</td><td>Pickle (Python-version bound, trusted files only); key = size + mtime of inputs.</td><td>delete <code>state/</code> to force rebuild</td></tr>
-<tr><td>scope</td><td>Not yet: SRAM array harness, sensitivity sweeps, multi-corner in one run.</td><td>one config per corner</td></tr>
+<tr><td>events</td><td>One moving input per event. A non-trigger preamble step later than t<sub>trig</sub> − <code>settle_window</code> is refused. Delay = first 50 % crossing; a later edge (glitch) is not reported.</td><td>see <code>docs/EVENT_AND_COUPLING.md</code>; waterfall marks ×N crossings</td></tr>
+<tr><td>scope</td><td>Not yet: SRAM array harness, multi-corner in one run.</td><td>one config per corner; sweeps: several cases in one change file</td></tr>
 </table>
-<div class="foot">18</div>
+<div class="foot">21</div>
 </section>
 
 <!-- 19 -->
@@ -592,28 +729,22 @@ full: false</pre>
 <h2>Future plans (1/2)</h2>
 <div class="cols">
 <div class="box">
-<h3><span class="tag">1</span>HSPICE / NanoSpice and StarRC / Quantus PEX</h3>
+<h3><span class="tag">1</span>NanoSpice / HSPICE and Glory / StarRC</h3>
 <ul>
-<li>Netlists are already HSPICE syntax (Spectre reads them via <code>simulator lang=spice</code>) → most work is the <b>sim backend</b>:
- <code>sim/hspice.py</code>: deck (<code>.option post</code>, <code>.tran</code>, <code>.ic/.nodeset</code>, PWL sources), run, read <code>.tr0</code>/CSV or <code>.measure</code>. NanoSpice: HSPICE-compatible deck, own launcher.</li>
-<li>Backend interface: <code>write_tb()</code>, <code>run()</code>, <code>waveforms()</code>; touch points today: <code>run.py</code>, <code>path.py</code>, <code>explain.py</code>, <code>sim/*</code>.</li>
-<li>MOSFET params: map NF / M / DELVTRAND names per simulator; keep the "refuse unknown names" check.</li>
-<li><b>PEX adapters</b>: <code>adapters/starrc_dspf.py</code>, <code>adapters/quantus_dspf.py</code> (and SPEF) to the same IR: layer map from <code>*|</code> / comment syntax, bbox if present, Cg vs Cc. Layer names stay in a profile.</li>
-<li>Regression: same design through two flows, compare levels and errors.</li>
+<li><b>Done in v0.2:</b> <code>backends.py</code> (reader / simulator lookup, dotted module paths), port checks <code>selftest --adapter</code> (what the tool needs from a DSPF) and <code>selftest --sim</code> (one-inverter deck vs the Spectre reference), <code>layer_names</code> / <code>device_params</code> maps in the PDK profile.</li>
+<li><b>Next:</b> <code>sim/nanospice.py</code> (deck, run, waveforms) and <code>adapters/glory_dspf.py</code>, written in the production environment from sample files, following <code>docs/PORT_HANDOFF.md</code>; then a NanoSpice baseline of the 27 demo checks compared with Spectre.</li>
+<li>Netlists are already SPICE syntax; only the testbench, the launcher and the waveform reader change.</li>
 </ul>
 </div>
 <div class="box">
-<h3><span class="tag">2</span>GUI</h3>
+<h3><span class="tag">2</span>GUI (done in v0.2)</h3>
 <ul>
-<li>Local web app over the existing HTML (Python stdlib <code>http.server</code> or FastAPI; no cloud, no LLM).</li>
-<li>Views: run report → stage table → click a stage = explain (reduced / polygon) → what-if form (scope, scale, dev, insert) → queue the run → result page appears in history.</li>
-<li>Click a node on the chain drawing to pick insert points; click elements to scale; the form writes the same YAML change file (reproducible from CLI).</li>
-<li>Compare panel: several what-ifs side by side (delay / slew bars).</li>
-<li>Same backend as the CLI; the GUI only writes configs and reads outputs.</li>
+<li>Local web app (stdlib server, 127.0.0.1, token): Run with the level grid, Explain at three levels, What-if editor with several cases, LLM prompt builder, history, trash. Walkthrough: <code>docs/pexreduce_gui_deck.html</code>.</li>
+<li>Next: compare panel across what-if files; a shared-server mode (one instance per user today).</li>
 </ul>
 </div>
 </div>
-<div class="foot">19</div>
+<div class="foot">22</div>
 </section>
 
 <!-- 20 -->
@@ -643,7 +774,7 @@ full: false</pre>
 </ul>
 </div>
 </div>
-<div class="foot">20</div>
+<div class="foot">23</div>
 </section>
 
 <script>

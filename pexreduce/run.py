@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """`pexreduce run <config.yaml>`: reduce -> (simulate full vs reduced) -> summary, per event x tol.
 
 Exit code: 0 if every verified metric is within verify.target, verify.fail_exit_code otherwise
@@ -15,11 +17,11 @@ from . import config as C
 from . import path as P
 from . import init as INIT
 from .adapters import cdl as CDL
-from .adapters import xact_dspf
 from .emit import readable, spice
 from .ir import spice_value
 from .reduce import lossless, netblock
-from .sim import psf, spectre
+from .sim import psf
+from . import backends as B
 
 
 def measure(wf, ev, outs, metrics) -> Dict[str, float]:
@@ -56,45 +58,122 @@ def _sim_timed(netlist, ev, wd, saves, init_nodes=None):
     return wf, bad, time.time() - t
 
 
+def _compare(row, meas, ref) -> float:
+    """fill metric / full / err% into row; -> worst relative error (inf if a measurement failed)"""
+    worst = 0.0
+    for k, f in ref.items():
+        m = meas[k]
+        if m != m or f != f:                             # NaN: the measurement itself failed
+            row[k] = m; row[k + ':full'] = f; row[k + ':err%'] = float('nan')
+            worst = float('inf')
+            continue
+        e = (m - f) / f
+        row[k] = round(m, 3)
+        row[k + ':full'] = round(f, 3)
+        row[k + ':err%'] = round(100 * e, 3)
+        worst = max(worst, abs(e))
+    row['worst_err%'] = round(100 * worst, 3) if worst != float('inf') else 'nan'
+    return worst
+
+
+def _cdl_init(cdl, top, init_nets, ev):
+    """init nets (DSPF names: NET or XINST/NET) -> nodes of the CDL hierarchy (NET or XINST.NET), case-insensitive.
+    -> ([(node, volts)], [nets not found])"""
+    if not init_nets:
+        return [], []
+    import re as _re
+    text = _re.sub(r'\n\+', ' ', Path(cdl).read_text(errors='replace'))
+    subs, cur = {}, None
+    for ln in text.splitlines():
+        w = ln.split()
+        if not w or w[0].startswith('*'):
+            continue
+        if w[0].upper() == '.SUBCKT':
+            cur = subs.setdefault(w[1].upper(), {'nets': {}, 'inst': {}})
+            for p in w[2:]:
+                cur['nets'].setdefault(p.upper(), p)
+        elif w[0].upper() == '.ENDS':
+            cur = None
+        elif cur is not None and w[0][0] in 'XxMm':
+            pins = [x for x in w[1:] if '=' not in x]
+            cell = pins[-1] if w[0][0] in 'Xx' else None
+            for p in (pins[:-1] if cell else pins[:4]):
+                cur['nets'].setdefault(p.upper(), p)
+            if cell:
+                cur['inst'][w[0].upper()] = (w[0], cell.upper())
+    out, miss = [], []
+    for net, v in init_nets.items():
+        parts, sub, names = net.split('/'), subs.get(top.upper()), []
+        for i, part in enumerate(parts):
+            if sub is None:
+                break
+            if i < len(parts) - 1:
+                hit = sub['inst'].get(part.upper()) or sub['inst'].get('X' + part.upper())
+                if not hit:
+                    sub = None; break
+                names.append(hit[0]); sub = subs.get(hit[1])
+            else:
+                hit = sub['nets'].get(part.upper())
+                if hit is None:
+                    sub = None; break
+                names.append(hit)
+        if sub is None:
+            miss.append(net)
+        else:
+            out.append(('.'.join(names), ev.level(v)))
+    return out, miss
+
+
 def _label(tol) -> str:
-    return tol if tol in ('polygon', 'pathcut') else f'tol {tol}'
+    return tol if tol in ('polygon', 'pathcut', 'pi', 'cdl') else f'tol {tol}'
 
 
 def _sim(netlist, ev, wd, saves, init_nodes=None):
     """init_nodes: [(node inside XDUT, volts)]; the first 200 are saved and checked at the trigger."""
     chk = [(f'XDUT.{n}', v) for n, v in (init_nodes or [])][:200]
-    spectre.deck(netlist, ev, wd, saves=list(saves) + [k for k, _ in chk], init_nodes=init_nodes)
-    spectre.run(wd)
-    wf = spectre.waveforms(wd)
+    sim = B.sim()
+    sim.deck(netlist, ev, wd, saves=list(saves) + [k for k, _ in chk], init_nodes=init_nodes)
+    sim.run(wd)
+    wf = sim.waveforms(wd)
+    low = {k.lower(): k for k in wf}                     # CDL port names may differ in case (clk vs CLK)
+    for s in list(saves) + [ev.trigger_pin]:
+        if s not in wf and s.lower() in low:
+            wf[s] = wf[low[s.lower()]]
     bad = P.check_init(wf, chk, ev.t_trig - ev.tr, ev.vdd - ev.vss) if chk else []
     return wf, bad
 
 
 def main(cfg_path, overrides=None, verify=None, log=print) -> int:
     cfg, events = C.load(cfg_path, overrides)
-    if verify is not None:
-        cfg['verify']['enable'] = verify
-    if cfg['input']['format'] != 'xact-dspf':
-        raise SystemExit(f"input.format {cfg['input']['format']!r} not supported yet (xact-dspf only)")
+    if verify is False:                                  # --no-verify: same as --sim none
+        for k in cfg['levels']:
+            cfg['levels'][k]['sim'] = False
+    LV = cfg['levels']
+    cfg['verify']['enable'] = LV['dspf']['sim']
+    B.reader(cfg['input']['format'])                     # refuses an unknown format before any work
     if cfg['reduce']['loads'] != 'keep_gates':
         raise SystemExit("reduce.loads: only 'keep_gates' is implemented")
-    if cfg['simulator']['backend'] != 'spectre':
-        raise SystemExit("simulator.backend: only 'spectre' is implemented")
+    sim = B.use(cfg)
     out = Path(cfg['output_dir'])
     out.mkdir(parents=True, exist_ok=True)
     import yaml
     (out / 'config.resolved.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False))
-    spectre.REUSE = bool(cfg['discovery']['reuse'])
+    sim.REUSE = bool(cfg['discovery']['reuse'])
     readable.CROSS_CC_GROUND = spice_value(str(cfg['reduce']['coupling']['cross_instance_ground_below']))
     t0 = time.time()
-    ckt = xact_dspf.read(cfg['input']['netlist'])
+    ckt = B.read_netlist(cfg)
     clean = lossless.cleanup(ckt) if cfg['reduce']['lossless'] else ckt
     cinfo = CDL.read(cfg['input']['cdl'], cfg['input']['top']) if cfg['input']['cdl'] else None
     log(f'read {Path(cfg["input"]["netlist"]).name}: {ckt.stats()}  ({time.time() - t0:.1f}s)')
     tols = [float(x) for x in cfg['reduce']['tol']]
+    for w in cfg.get('config_warnings') or []:
+        log(f'warning: {w}')
+    log('levels: netlist ' + ', '.join(k for k in LV if LV[k]['netlist'] and k not in ('dspf', 'cdl')) +
+        '; simulate ' + (', '.join(k for k in LV if LV[k]['sim']) or 'none'))
     jobs = int(cfg['simulator']['jobs'])
     vcfg = cfg['verify']
     rows: List[dict] = []
+    dspf_info: Dict[str, dict] = {}
     rep_events: List[dict] = []
     full_stats = ckt.stats()
     failed = False
@@ -148,14 +227,14 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
         cut = P.cut(clean, sel, ev)
         raw_cut = P.cut(ckt, sel, ev)
         nets = {}
-        if cfg['emit'].get('pathcut', True):             # path cut: the path's full RC, nothing reduced yet
+        if LV['pathcut']['netlist']:                     # path cut: the path's full RC, nothing reduced yet
             cmap = {}
             for n, nd in raw_cut.nodes.items():
                 cmap.setdefault(nd.net, n)
             cfile = spice.write(raw_cut, wd / 'pathcut' / f'{ev.name}_pathcut.sp', title=f'{ev.name} path cut')
             nets['pathcut'] = (raw_cut, {'flat': cfile}, [(cmap[n], ev.level(v)) for n, v in init_nets.items() if n in cmap])
         step('path cut')
-        if cfg['emit']['polygon']:                       # middle level: one R per layer shape, positions kept
+        if LV['polygon']['netlist']:                     # middle level: one R per layer shape, positions kept
             from .reduce import polygon
             pg = polygon.build(raw_cut)
             pmap = {}
@@ -191,6 +270,25 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
             except Exception as e:
                 log(f'   state not saved ({e}); explain / whatif will rebuild it')
             step(f'reduce tol {tol} + write')
+        if LV['pi']['netlist'] and tols:                 # simplest level: one C1-R-C2 per net, from the finest tol
+            try:
+                from .reduce import pi as PI
+                base_tol = min(tols)
+                red0 = nets[base_tol][0]
+                pick, pinfo = PI.for_reduced(red0, sel, ev, cinfo, tog)
+                pfile = spice.write(pick, wd / 'pi' / f'{ev.name}_pi.sp', title=f'{ev.name} pi level (from tol {base_tol})')
+                first = {}
+                for n_, nd in pick.nodes.items():
+                    first.setdefault(nd.net, n_)
+                pdrv = PI.node_map(pinfo)
+                pi_init = [(pdrv.get(n) or first[n], ev.level(v)) for n, v in init_nets.items() if (pdrv.get(n) or first.get(n))]
+                nets['pi'] = (pick, {'flat': pfile}, pi_init)
+                kept = [i for i in pinfo if 'kept' in i]
+                log(f'   pi level: {len(pinfo) - len(kept)} nets as C1-R-C2'
+                    + (f"; kept as reduced: {', '.join(i['net'] + ' (' + i['kept'] + ')' for i in kept[:4])}" if kept else ''))
+                step('pi level')
+            except Exception as e:
+                log(f'   pi level skipped ({type(e).__name__}: {e})')
         # ---- verification (full reference + every tol, in parallel)
         picked = None
         try:                                           # path waterfall / neighbour charts: nodes to save in the full sim
@@ -203,8 +301,15 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
             full_init = [(INIT.dspf_node(ckt, n), ev.level(v)) for n, v in init_nets.items()]
             tasks = {'full': (cfg['input']['netlist'], wd / 'full', full_init)}
             for tol, (red, files, red_init) in nets.items():
+                if not LV[tol if tol in ('polygon', 'pathcut', 'pi') else 'reduced']['sim']:
+                    continue
                 tasks[tol] = (files.get('readable') or files['flat'],
-                              wd / (tol if tol in ('polygon', 'pathcut') else f'tol{tol}') / 'sim', red_init)
+                              wd / (tol if tol in ('polygon', 'pathcut', 'pi') else f'tol{tol}') / 'sim', red_init)
+            if LV['cdl']['sim']:                         # pre-layout: same stimulus and models, no parasitics
+                cdl_init, unmapped = _cdl_init(cfg['input']['cdl'], cfg['input']['top'], init_nets, ev)
+                if unmapped:
+                    log(f"   cdl: {len(unmapped)} init net(s) not found in the CDL: {', '.join(unmapped[:5])}")
+                tasks['cdl'] = (cfg['input']['cdl'], wd / 'cdl' / 'sim', cdl_init)
             with ThreadPoolExecutor(max_workers=jobs) as ex:
                 extra = [s for s in waves.saves(picked, ckt.ports) if s not in saves] if picked else []
                 futs = {k: ex.submit(_sim_timed, nl, ev, d, saves + (extra if k == 'full' else []), ini)
@@ -227,25 +332,24 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
         else:
             REV['levels'].append(dict(level='full DSPF', R=full_stats['R'], Cg=full_stats['C'] - full_stats['Cc'],
                                       Cc=full_stats['Cc'], MOSFET=full_stats['devices'], netlist=cfg['input']['netlist']))
+        cdl_rows = None
+        if vcfg['enable'] and 'cdl' in res:
+            row = dict(event=ev.name, tol='cdl', R=0, C=0, Cc=0, MOSFET=full_stats['devices'], netlist=cfg['input']['cdl'])
+            _compare(row, res['cdl'], ref)
+            row['status'] = 'INFO'
+            cdl_rows = (row, dict(level='cdl (no parasitics)', R=0, Cg=0, Cc=0, MOSFET=full_stats['devices'],
+                                  netlist=row['netlist'], sim=str(wd / 'cdl' / 'sim'),
+                                  metrics={k: (row[k], row[k + ':err%']) for k in ref},
+                                  worst=row['worst_err%'], status='INFO', time_s=simt.get('cdl')))
         for tol, (red, files, _ri) in nets.items():
             st = red.stats()
             row = dict(event=ev.name, tol=tol, R=st['R'], C=st['C'] - st['Cc'], Cc=st['Cc'], MOSFET=st['devices'],
                        netlist=str(files.get('readable') or files['flat']))
-            if vcfg['enable']:
-                worst = 0.0
-                for k, f in ref.items():
-                    m = res[tol][k]
-                    if m != m or f != f:                     # NaN: the measurement itself failed
-                        row[k] = m; row[k + ':full'] = f; row[k + ':err%'] = float('nan')
-                        worst = float('inf')
-                        continue
-                    e = (m - f) / f
-                    row[k] = round(m, 3)
-                    row[k + ':full'] = round(f, 3)
-                    row[k + ':err%'] = round(100 * e, 3)
-                    worst = max(worst, abs(e))
-                row['worst_err%'] = round(100 * worst, 3) if worst != float('inf') else 'nan'
+            if vcfg['enable'] and tol in res:
+                worst = _compare(row, res[tol], ref)
                 row['status'] = 'PASS' if (worst <= float(vcfg['target']) and not bad.get(tol) and not bad.get('full')) else 'FAIL'
+                if tol == 'pi':                              # informational: shown, never fails the run
+                    row['status'] = 'INFO'
                 failed |= row['status'] == 'FAIL'
                 log(f'   {_label(tol):<9} R={st["R"]:<4} C={row["C"]:<4} Cc={st["Cc"]:<4} MOSFET={st["devices"]:<4} '
                     f'worst {row["worst_err%"]}%  {row["status"]}\n      ' +
@@ -253,19 +357,29 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
             else:
                 row['status'] = 'NOT VERIFIED'
                 log(f'   {_label(tol):<9} R={st["R"]:<4} C={row["C"]:<4} Cc={st["Cc"]:<4} -> {row["netlist"]}')
-            reduced = tol not in ('polygon', 'pathcut')
+            reduced = tol not in ('polygon', 'pathcut', 'pi')
             row['schematic'] = _schematic(cfg, ev, tol, red, sel, tog, cinfo, wd, log) if reduced else ''
             row['canvas'] = _canvas(cfg, ev, tol, red, sel, tog, cinfo, wd, log) if reduced else ''
             rows.append(row)
             REV['levels'].append(dict(
-                level=_label(tol) if tol in ('polygon', 'pathcut') else f'reduced tol {tol}', R=st['R'],
+                level=_label(tol) if tol in ('polygon', 'pathcut', 'pi') else f'reduced tol {tol}', R=st['R'],
                 Cg=st['C'] - st['Cc'], Cc=st['Cc'], MOSFET=st['devices'], netlist=row['netlist'],
                 sim=str(wd / (tol if not reduced else f'tol{tol}') / 'sim'),
-                metrics={k: (row[k], row[k + ':err%']) for k in (ref if vcfg['enable'] else {})},
+                metrics={k: (row[k], row[k + ':err%']) for k in (ref if tol in res else {})} if vcfg['enable'] else {},
                 worst=row.get('worst_err%'), status=row['status'], time_s=simt.get(tol) if vcfg['enable'] else None))
             if reduced and row['schematic'] and not REV.get('schematic'):
                 REV['schematic'] = row['schematic']
                 REV['stages'] = _stage_table(red, sel, ev, cinfo, tog)
+        if cdl_rows:                                     # pre-layout row last
+            rows.append(cdl_rows[0])
+            REV['levels'].append(cdl_rows[1])
+            r_ = cdl_rows[0]
+            log(f"   cdl       no parasitics (pre-layout)       worst {r_['worst_err%']}%  INFO\n      " +
+                '  '.join(f'{k} {r_[k + ":err%"]:+.2f}%' for k in ref))
+        dspf_info[ev.name] = dict(R=full_stats['R'], C=full_stats['C'] - full_stats['Cc'], Cc=full_stats['Cc'],
+                                  MOSFET=full_stats['devices'], netlist=cfg['input']['netlist'],
+                                  status='reference' if vcfg['enable'] else 'not simulated',
+                                  metrics={k: round(v, 3) for k, v in ref.items()} if vcfg['enable'] else {})
         if picked and vcfg['enable']:
             try:
                 REV['waves'] = _waves(wf_full, picked, ev, ckt, REV.get('stages') or [], wd)
@@ -290,6 +404,7 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
                     r['canvas_prelayout'] = pre
         step('schematics' + (' + Analog Canvas' if cfg['emit']['canvas'].get('enable') else ''))
     _summary(out, cfg, rows)
+    (out / 'dspf.json').write_text(json.dumps(dspf_info, indent=1))   # the input row for the GUI level table
     code = int(vcfg['fail_exit_code']) if (failed and vcfg['enable']) else 0
     import sys
     from . import report
@@ -337,13 +452,29 @@ def _stage_table(red, sel, ev, cinfo, tog) -> List[dict]:
         segs = segment_list(red, sel, ev, cinfo, tog)
     except Exception:
         return []
+    parent, rval = {}, {}                              # reduced tree: n2 hangs below n1 (as in the schematic)
+    for r in red.res:
+        parent[r.n2] = r.n1
+        rval[r.n2] = r.value
+
+    def height(n):                                     # R from the driver down to node n
+        h, seen = 0.0, set()
+        while n in parent and n not in seen:
+            seen.add(n); h += rval[n]; n = parent[n]
+        return h
+
     for s in segs:
         up = s['net']
         on = lambda n: (red.net_of(n) or n).upper() == up
         rs = [r.value for r in red.res if on(r.n1)]
         cg = sum(c.value for c in red.caps if not c.coupling and on(c.n1))
         cc = sum(c.value for c in red.caps if c.coupling and (on(c.n1) or on(c.n2)))
-        s['R'] = f'{max(rs):.1f} ohm' if rs else ''
+        nodes = [n for n, nd in red.nodes.items() if (nd.net or '').upper() == up]
+        rx = {x.split('.')[0].upper() for x in s.get('receivers') or []}
+        path_rx = [n for n in nodes if ':' in n and n.split(':', 1)[1].upper() in rx]
+        rp = max([height(n) for n in path_rx] or [height(n) for n in nodes] or [0.0])
+        s['R'] = f'{rp:.1f} ohm' if rs else ''           # driver -> farthest path receiver
+        s['Rt'] = f'{sum(rs):.1f} ohm' if rs else ''                 # every reduced R on the net, summed
         s['Cg'] = f'{cg * 1e15:.3f} fF'
         s['Cc'] = f'{cc * 1e15:.3f} fF'
         s['n'] = len(s['elements'])

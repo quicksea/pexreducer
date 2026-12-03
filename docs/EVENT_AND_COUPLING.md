@@ -89,11 +89,21 @@ Let span = VDD − VSS.
 
 Total C is never lost: each cap either stays or becomes ground C of the same value.
 
+**Pi level** (one C1 - R - C2 per net, built from the reduced level): every cap, ground or coupling, is split
+between the net's two ends by its position (the share of resistance it has in common with the driver -> receiver
+path). A coupling cap is split at both of its ends, so a Cc between two pi nets can become up to four smaller Cc
+between their ends; a Cc whose two ends land on the same node disappears (it no longer couples anything); parallel
+caps between the same two nodes are summed. Total C per net is kept exactly.
+
+**CDL level:** the pre-layout netlist has no parasitics at all, so no coupling: it shows how much the wiring and
+coupling add (about half of the delay in the demo examples).
+
 ## 6. How errors would show
 
 Verification compares every level with the **full DSPF** under the same stimulus. The full DSPF includes every
 real coupling, so a wrong treatment of a moving neighbour shows up as a larger "path cut vs full" error. In the four
-examples that error is 0.002–0.61 %.
+examples that error is 0.002–0.61 %. The levels after the path cut (polygon, reduced, pi) are compared with the
+same full DSPF, so their errors include the cut's.
 
 ## 7. Waveform charts (run report)
 
@@ -107,6 +117,9 @@ no netlist or result.
   k = 1 − ΔV_aggressor / ΔV_victim over the edge. k is information only; the tool does not apply it.
 
 ## 8. Open (discussed, not implemented)
+
+Shelved by the user (2026-12-02, "not clearly formulated"): inputs that move together with or after the trigger
+(quasi-static / co-trigger pins). Not to be pursued until it is reformulated.
 
 - Delay to the **last** edge after which the output is stable, instead of the first crossing; a glitch count per
   output.

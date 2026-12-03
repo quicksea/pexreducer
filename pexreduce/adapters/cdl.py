@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Optional pre-layout CDL/SPICE reader: cell masters, their pin order, and the top-level
 instance -> master / pin -> net map. Used only for naming (readable netlist); never required."""
 from __future__ import annotations

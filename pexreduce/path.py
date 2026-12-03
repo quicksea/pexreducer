@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Event discovery, device classification and cut (M1).
 
 discover():  simulate the ideal-wire netlist (R shorted, C dropped) under the event;
@@ -21,7 +23,8 @@ from typing import Dict, List, Set, Tuple
 from .event import Event
 from .ir import Cap, Circuit
 from .emit import spice
-from .sim import psf, spectre
+from .sim import psf
+from . import backends as B
 from .transform import _UF, _priority
 
 
@@ -77,9 +80,10 @@ def discover(ckt: Circuit, event: Event, workdir, init_nets: Dict[str, int] = No
     iw, rep = ideal_wire_with_map(ckt)
     nl = spice.write(iw, workdir / 'ideal_wire.sp', title=f'{ckt.name} ideal wire (discovery)')
     init_nodes = [(rep[n], event.level(v)) for n, v in (init_nets or {}).items() if n in rep]
-    spectre.deck(nl, event, workdir, save_all=True, init_nodes=init_nodes)
-    spectre.run(workdir)
-    wf = spectre.waveforms(workdir)
+    sim = B.sim()
+    sim.deck(nl, event, workdir, save_all=True, init_nodes=init_nodes)
+    sim.run(workdir)
+    wf = sim.waveforms(workdir)
     t = wf['time']
     span = event.vdd - event.vss
     if init_report is not None and init_nodes:

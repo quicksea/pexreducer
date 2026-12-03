@@ -1,0 +1,599 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
+"""Read the project folder for the GUI: run configs and what their runs wrote. Read-only.
+
+P1: configs (configs/*.yaml), per config: resolved name / output folder / events, levels from summary.csv, report and
+    waveform-chart links.
+P2 (reserved): stage list (explain --list), explain / what-if history (report/explain/history.json), change files.
+"""
+from __future__ import annotations
+import csv
+import json
+import time
+from pathlib import Path
+from typing import List, Optional
+
+
+def rel(root: Path, p) -> str:
+    """project-relative path for /files/ links ('' if outside the project or missing)"""
+    try:
+        q = Path(p).resolve()
+        if root.resolve() not in q.parents:              # a copied project: map .../runs/... into this project
+            parts = q.parts
+            if 'runs' in parts:
+                q = root.resolve().joinpath(*parts[len(parts) - 1 - parts[::-1].index('runs'):])
+        return str(q.relative_to(root.resolve())) if q.exists() else ''
+    except (ValueError, OSError):
+        return ''
+
+
+def configs(root: Path, with_text: bool = False) -> List[dict]:
+    out = []
+    for p in sorted((root / 'configs').glob('*.y*ml')):
+        d = config_info(root, p)
+        if with_text:
+            d['text'] = p.read_text()
+        out.append(d)
+    return out
+
+
+def config_info(root: Path, p: Path) -> dict:
+    from .. import config as C
+    from .manage import is_protected
+    d = dict(path=str(p.relative_to(root)), file=p.name, protected=is_protected(root, str(p.relative_to(root))))
+    try:
+        cfg, events = C.load(str(p))
+    except Exception as e:                             # show the loader's message, do not hide the config
+        d['error'] = str(e)
+        return d
+    out_dir = Path(cfg['output_dir'])
+    tr = cfg['trigger']
+    d.update(name=cfg['name'], events=[e.name for e in events], output_dir=rel(root, out_dir) or str(out_dir),
+             trigger=f"{tr['pin']} {tr.get('edge', 'rise')} @ {tr.get('t', '1n')}",
+             netlist=Path(cfg['input']['netlist']).name, top=cfg['input'].get('top', ''))
+    d['run'] = run_info(root, out_dir)
+    d['levels'] = {k: {'netlist': v['netlist'], 'sim': v['sim']} for k, v in cfg['levels'].items()}
+    d['has_cdl'] = bool(cfg['input'].get('cdl'))
+    return d
+
+
+def run_info(root: Path, out_dir: Path) -> dict:
+    """what the last `run` of this config wrote"""
+    summ = out_dir / 'summary.csv'
+    if not summ.exists():
+        return dict(exists=False)
+    rows = list(csv.DictReader(summ.open()))
+    levels = []
+    for r in rows:
+        tol = r.get('tol', '')
+        levels.append(dict(event=r.get('event', ''),
+                           level={'pathcut': 'path cut', 'polygon': 'polygon', 'pi': 'pi (C1-R-C2)',
+                                  'cdl': 'cdl (no parasitics)'}.get(tol, f'reduced tol {tol}' if tol else ''),
+                           R=r.get('R', ''), C=r.get('C', ''), Cc=r.get('Cc', ''), MOSFET=r.get('MOSFET', ''),
+                           worst=r.get('worst_err%', ''), status=r.get('status', r.get('note', '')),
+                           netlist=rel(root, r['netlist']) if r.get('netlist') else ''))
+    # the input row first per event (dspf.json from the run; older runs: path from the resolved config only)
+    dj = out_dir / 'dspf.json'
+    dinfo = {}
+    try:
+        dinfo = json.loads(dj.read_text()) if dj.exists() else {}
+    except Exception:
+        pass
+    if not dinfo:
+        try:
+            import yaml
+            rc = yaml.safe_load((out_dir / 'config.resolved.yaml').read_text())
+            dinfo = {e: dict(netlist=rc['input']['netlist']) for e in {lv['event'] for lv in levels if lv['event']}}
+        except Exception:
+            pass
+    out, done = [], set()
+    for lv in levels:
+        e = lv['event']
+        if e not in done and e in dinfo:
+            d = dinfo[e]
+            out.append(dict(event=e, level='DSPF (full, the reference)', R=d.get('R', ''), C=d.get('C', ''),
+                            Cc=d.get('Cc', ''), MOSFET=d.get('MOSFET', ''), worst='', status='REFERENCE'
+                            if d.get('status', 'reference') == 'reference' else 'NOT VERIFIED',
+                            netlist='', path=str(Path(d['netlist']).resolve()) if d.get('netlist') else ''))
+        done.add(e)
+        out.append(lv)
+    levels = out
+    waves = []
+    for ev in sorted({lv['event'] for lv in levels if lv['event']}):
+        wd = out_dir / ev / 'waves'
+        waves.append(dict(event=ev, waterfall=rel(root, wd / 'waterfall.svg'), neighbours=rel(root, wd / 'neighbours.svg'),
+                          schematic=rel(root, next(iter(sorted((out_dir / ev).glob('tol*/schematic/index.html'))), ''))))
+    return dict(exists=True, when=time.strftime('%Y-%m-%d %H:%M', time.localtime(summ.stat().st_mtime)),
+                report=rel(root, out_dir / 'report' / 'index.html'), summary=rel(root, out_dir / 'summary.md'),
+                history=rel(root, out_dir / 'report' / 'explain' / 'index.html'), levels=levels, waves=waves)
+
+
+# ------------------------------------------------------------------ pasted configs (P1)
+import re as _re
+_NAME = _re.compile(r'^[A-Za-z0-9_.-]{1,80}$')
+TOP_KEYS_EXTRA = {'supplies', 'trigger'}            # required keys that have no default in config.DEFAULTS
+
+
+def _fname(name: str) -> str:
+    name = (name or '').strip()
+    if not name:
+        raise ValueError('fill in a file name (or start the YAML with a "# file: my_name" comment / a name: key)')
+    if not name.endswith(('.yaml', '.yml')):
+        name += '.yaml'
+    if not _NAME.match(name) or name.startswith('.'):
+        raise ValueError('file name: letters, digits, _ . - only (no folders), e.g. my_event_tt0p5v.yaml')
+    return name
+
+
+def _unknown_keys(d: dict) -> List[str]:
+    """keys the tool does not know (an LLM may invent them; the loader ignores them silently).
+    Checked: the top level, input and trigger (their full key sets are known); other sections are not checked."""
+    from ..config import DEFAULTS
+    sub = {'input': set(DEFAULTS['input']) | {'netlist', 'top'}, 'trigger': {'pin', 'edge', 't', 'tr'}}
+    out = [k for k in d if k not in DEFAULTS and k not in TOP_KEYS_EXTRA]
+    for k, keys in sub.items():
+        if isinstance(d.get(k), dict):
+            out += [f'{k}.{s}' for s in d[k] if s not in keys]
+    return out
+
+
+def _under(root: Path, p) -> str:
+    """project-relative if inside the project (the folder need not exist yet), else as given"""
+    try:
+        return str(Path(p).resolve().relative_to(root.resolve()))
+    except ValueError:
+        return str(p)
+
+
+def check_text(root: Path, name: str, text: str, where: Path = None, new: bool = True) -> dict:
+    """validate pasted YAML as if it were configs/<name>: parse, run the config loader, check referenced files.
+    where: the folder its relative paths start from (default root/configs); new: warn if the name is taken"""
+    where = Path(where) if where is not None else root / 'configs'
+    import yaml
+    from .. import config as C
+    res = dict(ok=False, warnings=[], file=None)
+    try:
+        res['file'] = _fname(name)
+    except ValueError as e:
+        res['error'] = str(e)
+        return res
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        res['error'] = f'not valid YAML: {e}'
+        return res
+    if not isinstance(data, dict):
+        res['error'] = 'the YAML must be a mapping (key: value lines), not a list or a single value'
+        return res
+    for k in ('input', 'trigger', 'supplies'):
+        if k not in data:
+            res['error'] = f'missing required key: {k}'
+            return res
+    tmp = where / f'.gui_check_{abs(hash(text)) % 10**8}.tmp'
+    try:
+        tmp.write_text(text)
+        cfg, events = C.load(str(tmp))
+    except Exception as e:
+        res['error'] = f'the config loader refused it: {type(e).__name__}: {e}'
+        return res
+    finally:
+        if tmp.exists():                               # Python 3.8: no unlink(missing_ok)
+            tmp.unlink()
+    res['warnings'] += cfg.get('config_warnings') or []
+    unk = _unknown_keys(data)
+    if unk:
+        res['warnings'].append('keys the tool does not know (ignored): ' + ', '.join(unk))
+    inp = cfg['input']
+    for k in ('netlist', 'cdl', 'pdk_profile'):
+        if inp.get(k) and not Path(inp[k]).exists():
+            res['warnings'].append(f'input.{k} not found: {data["input"].get(k)} (paths are relative to the config folder)')
+    for i, p in enumerate(cfg['simulator']['includes']):
+        if not Path(p).exists():
+            res['warnings'].append(f'simulator.includes[{i}] not found: {data.get("simulator", {}).get("includes", ["?"])[i]}')
+    if cfg['loads'].get('file') and not Path(cfg['loads']['file']).exists():
+        res['warnings'].append(f'loads.file not found: {data["loads"]["file"]}')
+    if new and (where / res['file']).exists():
+        res['warnings'].append(f'configs/{res["file"]} already exists: choose another name to save')
+    tr = cfg['trigger']
+    res.update(ok=True, info=dict(name=cfg['name'], events=[e.name for e in events],
+                                  trigger=f"{tr['pin']} {tr.get('edge', 'rise')} @ {tr.get('t', '1n')}",
+                                  static=', '.join(f'{k}={v}' for k, v in cfg['static'].items()),
+                                  output_dir=_under(root, cfg['output_dir'])))
+    return res
+
+
+def save_text(root: Path, name: str, text: str) -> dict:
+    res = check_text(root, name, text)
+    if not res['ok']:
+        return res
+    p = root / 'configs' / res['file']
+    if p.exists():
+        res.update(ok=False, error=f'configs/{res["file"]} already exists; choose another name')
+        return res
+    p.write_text(text if text.endswith('\n') else text + '\n')
+    import time as _t
+    with open(root / 'cmd.log', 'a') as f:
+        f.write(f'# {_t.strftime("%Y-%m-%d %H:%M:%S")} GUI: saved configs/{res["file"]} from pasted YAML '
+                f'({len(text.splitlines())} lines)\n')
+    res['path'] = f'configs/{res["file"]}'
+    return res
+
+
+def levels_block(levels: dict, tol=None) -> str:
+    """the `levels:` section as YAML text (one line per level)"""
+    from .. import config as C
+    out = ['levels:                     # netlist: write it; sim: simulate it and compare with the full DSPF']
+    for k in C.LEVELS:
+        v = levels.get(k) or C.LEVEL_DEFAULTS[k]
+        f = ([] if k in C.LOCKED_NETLIST else [f"netlist: {'true' if v.get('netlist') else 'false'}"]) + \
+            [f"sim: {'true' if v.get('sim') else 'false'}"] + ([f'tol: {tol}'] if k == 'reduced' and tol else [])
+        out.append(f'  {k + ":":9s} {{{", ".join(f)}}}')
+    return '\n'.join(out) + '\n'
+
+
+def save_levels(root: Path, cfg_rel: str, levels: dict) -> dict:
+    """write the levels into the config file itself: replace its top-level `levels:` block (or append one). The old
+    file goes to trash/ first. Example configs are protected."""
+    import re as _re, time as _t, yaml
+    from .. import config as C
+    from .manage import is_protected, _to_trash
+    p = (root / cfg_rel).resolve()
+    if is_protected(root, cfg_rel):
+        return dict(ok=False, error=f'{cfg_rel} is a protected example; use "Copy into a new config" first')
+    text = p.read_text()
+    raw = yaml.safe_load(text) or {}
+    tol = ((raw.get('levels') or {}).get('reduced') or {}).get('tol') if isinstance(raw.get('levels'), dict) else None
+    if tol is None:
+        tol = (raw.get('reduce') or {}).get('tol')
+    block = levels_block(levels, tol if tol not in (None, [0.3], 0.3) else None)
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, ln in enumerate(lines) if _re.match(r'^levels\s*:', ln)), None)
+    if start is None:
+        new = text + ('' if text.endswith('\n') else '\n') + '\n' + block
+    else:
+        end = start + 1
+        while end < len(lines) and (lines[end].startswith((' ', '\t')) or not lines[end].strip()):
+            end += 1
+        new = ''.join(lines[:start]) + block + ''.join(lines[end:])
+    tmp = p.with_name(f'.gui_levels_{p.name}.tmp')
+    tmp.write_text(new)
+    try:
+        C.load(str(tmp))
+    except Exception as e:
+        tmp.unlink()
+        return dict(ok=False, error=f'the new levels do not load: {e}')
+    import shutil
+    keep = p.with_name(p.name + '.before_levels')
+    shutil.copy2(p, keep)
+    _to_trash(root, [keep], f'{p.stem}_before_levels')
+    tmp.replace(p)
+    with open(root / 'cmd.log', 'a') as f:
+        f.write(f'# {_t.strftime("%Y-%m-%d %H:%M:%S")} GUI: wrote the levels section of {cfg_rel} '
+                f'(old file in trash/)\n')
+    return dict(ok=True, path=cfg_rel, text=new)
+
+
+# ------------------------------------------------------------------ P2: stages, history, change files
+def _out_dir(root: Path, cfg_rel: str) -> Path:
+    from .. import config as C
+    cfg, _ = C.load(str(root / cfg_rel))
+    return Path(cfg['output_dir'])
+
+
+_STAGE = _re.compile(r'^stage (\d+): ([^:]+):(.+?)->(\S+)\s+\((\d+) reduced')
+
+
+def stages(root: Path, cfg_rel: str) -> dict:
+    """path stages of the first event: from report/run.json (R / Cg / Cc per stage) or `explain --list`"""
+    import json
+    out = _out_dir(root, cfg_rel)
+    rj = out / 'report' / 'run.json'
+    if rj.exists():
+        ev = (json.loads(rj.read_text()).get('events') or [{}])[0]
+        if ev.get('stages'):
+            num = lambda s: float(str(s or '0').split()[0] or 0)
+            return dict(source='run.json', event=ev.get('name', ''), stages=[
+                dict(stage=s['stage'], net=s.get('net', ''), driver=s.get('driver', ''), cell=s.get('cell', ''),
+                     receivers=s.get('receivers') or [],
+                     segment=', '.join(s.get('ids') or []) or s.get('net', ''), n=s.get('n'),
+                     R=num(s.get('R')), Rt=num(s.get('Rt')) if s.get('Rt') else None, Cg=num(s.get('Cg')),
+                     Cc=num(s.get('Cc'))) for s in ev['stages']],
+                schematic=_schematic(root, out, ev.get('name', '')))
+    if not (out / 'summary.csv').exists():
+        return dict(source='', stages=[], schematic=None, error='no run yet: run this config first (Run tab)')
+    from .jobs import run_now
+    rc, lines = run_now(root, ['explain', cfg_rel, '--list', '--no-page'])
+    st = []
+    for ln in lines:
+        m = _STAGE.match(ln.strip())
+        if m:
+            st.append(dict(stage=int(m.group(1)), net=m.group(2), driver=m.group(3).split('->')[0],
+                           segment=f'{m.group(2)}:{m.group(3)}->{m.group(4)}', n=int(m.group(5)), R=None, Cg=None, Cc=None))
+    return dict(source='explain --list', stages=st, schematic=_schematic(root, out, ''),
+                error='' if st else '\n'.join(lines[-8:]))
+
+
+def _schematic(root: Path, out: Path, event: str):
+    """the reduced gate-level drawing of the run (first tol): {svg, page} project-relative, or None"""
+    evd = [out / event] if event else sorted(p for p in out.iterdir() if p.is_dir() and p.name != 'report')
+    for d in evd:
+        for sd in sorted(d.glob('tol*/schematic')):
+            if (sd / 'top.svg').exists():
+                return dict(svg=rel(root, sd / 'top.svg'), page=rel(root, sd / 'index.html'), tol=sd.parent.name[3:])
+    return None
+
+
+def history(root: Path, cfg_rel: str) -> List[dict]:
+    """explain / what-if calls of this config's run, newest first (report/explain/history.json)"""
+    import json
+    h = _out_dir(root, cfg_rel) / 'report' / 'explain' / 'history.json'
+    if not h.exists():
+        return []
+    out = []
+    for e in json.loads(h.read_text()):
+        e = dict(e)
+        page = h.parent / e['page'] if e.get('page') else None
+        e['file'] = e.get('page', '')                       # the page's file name (key for removing it)
+        e['page'] = rel(root, page) if page else ''
+        e['images'] = _page_images(root, page) if page else []
+        out.append(e)
+    return list(reversed(out))
+
+
+def _page_images(root: Path, page: Path) -> List[str]:
+    """the drawings a call page shows (project-relative), most telling first: insert, detail, segment, chain, overview"""
+    if not page.exists():
+        return []
+    imgs = []
+    for src in _re.findall(r'<img class="svg" src="([^"]+)"', page.read_text(errors='replace')):
+        r = rel(root, (page.parent / src).resolve())
+        if r and r not in imgs:
+            imgs.append(r)
+    order = ('insert_', 'detail_', 'segment_', 'polygon', 'overview')
+    rank = lambda p: next((i for i, k in enumerate(order) if k in Path(p).name), len(order))
+    return sorted(imgs, key=rank)[:4]
+
+
+def change_files(root: Path, cfg_rel: str = '') -> List[dict]:
+    """what-if change files under configs/whatif/ (the header comment says what each asks); mine = for this design"""
+    out = []
+    base = root / 'configs' / 'whatif'
+    for p in sorted(base.rglob('*.y*ml')) if base.exists() else []:
+        text = p.read_text()
+        com = [ln.lstrip('# ').rstrip() for ln in text.splitlines() if ln.startswith('#')]
+        com = [c for c in com if not c.lower().startswith(('file:', 'names:', 'run:'))]   # the question, not the bookkeeping
+        head = [c[len('question:'):].strip() if c.lower().startswith('question:') else c for c in com][:2]
+        out.append(dict(path=str(p.relative_to(root)), group=str(p.parent.relative_to(base)), file=p.name,
+                        question=' '.join(head), text=text))
+    from .manage import protected
+    prot = protected(root)
+    for f in out:
+        f['mine'] = related(f, cfg_rel)
+        f['protected'] = f['path'] in prot
+    return out
+
+
+def related(f: dict, cfg_rel: str) -> bool:
+    """a change file written for this design: its path or header names the config or its design prefix (wldec6, dff4)"""
+    stem = Path(cfg_rel).stem.lower() if cfg_rel else ''
+    pre = stem.split('_')[0]
+    hay = (f['path'] + ' ' + f['text'][:400]).lower()
+    return bool(stem) and (stem in hay or bool(_re.search(r'(^|[^a-z0-9])' + _re.escape(pre) + r'([^a-z0-9]|$)', hay)))
+
+
+def save_change(root: Path, name: str, text: str) -> dict:
+    """pasted change-file YAML -> configs/whatif/gui/<time>_<name>.yaml (never overwrites; logged)"""
+    import yaml
+    try:
+        stem = _fname(name)[:-5]
+    except ValueError as e:
+        return dict(ok=False, error=str(e))
+    try:                                         # one or several cases (separated by a line ---)
+        docs = [x for x in yaml.safe_load_all(text) if x is not None]
+    except yaml.YAMLError as e:
+        return dict(ok=False, error=f'not valid YAML: {e}')
+    if not docs:
+        return dict(ok=False, error='empty: paste the change file')
+    from ..whatif import MAX_CASES, SPEC_KEYS
+    if len(docs) > MAX_CASES:
+        return dict(ok=False, error=f'{len(docs)} cases; at most {MAX_CASES} in one file')
+    bad = [k for k, x in enumerate(docs, 1) if not isinstance(x, dict)]
+    if bad:
+        return dict(ok=False, error=(f'case {bad[0]}: ' if len(docs) > 1 else '') + 'the YAML must be a mapping (key: value lines)')
+    unk = sorted({str(k) for x in docs for k in x if k not in SPEC_KEYS})
+    d = root / 'configs' / 'whatif' / 'gui'
+    d.mkdir(parents=True, exist_ok=True)
+    import time as _t
+    p = d / f'{_t.strftime("%Y%m%d_%H%M%S")}_{stem}.yaml'
+    if p.exists():
+        return dict(ok=False, error=f'{p.name} exists; wait a second and save again')
+    p.write_text(text if text.endswith('\n') else text + '\n')
+    with open(root / 'cmd.log', 'a') as f:
+        f.write(f'# {_t.strftime("%Y-%m-%d %H:%M:%S")} GUI: saved {p.relative_to(root)} from pasted YAML\n')
+    return dict(ok=True, path=str(p.relative_to(root)),
+                warnings=[f'unknown keys {", ".join(map(str, unk))}: Check will refuse the file (allowed: {", ".join(SPEC_KEYS)})'] if unk else [])
+
+
+# ------------------------------------------------------------------ P2: prompt for an offline LLM
+def _guide() -> str:
+    for d in (Path(__file__).resolve().parents[2] / 'docs', Path.cwd() / 'docs'):
+        if (d / 'OFFLINE_LLM_GUIDE.md').exists():
+            return (d / 'OFFLINE_LLM_GUIDE.md').read_text()
+    return ''
+
+
+def _section(text: str, start: str, stop: str) -> str:
+    i = text.find(start)
+    if i < 0:
+        return ''
+    j = text.find(stop, i + len(start))
+    return text[i:j if j > 0 else None].strip()
+
+
+_ELEM = _re.compile(r'^(\S+) +\((R|C|Cc)\) = ([\d.]+ \S+)')
+_LAYER = _re.compile(r'^  (\S+(?: \([^)]*\))?) +([\d.]+ \S+) +([\d.]+)%')
+_SHAPE = _re.compile(r'^\s*│ (R_\S+) +(\S+) +([\d.]+ ohm)')
+_NODE = _re.compile(r'^\s*┼ node (\S+)')
+
+
+def name_sheet(root: Path, cfg_rel: str, stage: int, polygon: bool = True, max_rows: int = 60) -> List[str]:
+    """the names an LLM may use for stage K, compact: per-layer totals, reduced elements (main layers),
+    reduced tree, and (polygon) the shape chain driver -> receiver with the node between shapes"""
+    from .jobs import run_now
+    rc, lines = run_now(root, ['explain', cfg_rel, '--stage', str(stage), '--no-page'])
+    if rc:
+        return [f'(explain --stage {stage} failed: {lines[-1] if lines else rc})']
+    out, sec, cur, elems, totals, tree = [], None, None, [], {'R': [], 'C': [], 'Cc': []}, []
+    for ln in lines:
+        m = _re.match(r'^all (R|C|Cc) of stage \d+, by layer:', ln)
+        if m:
+            sec, cur = m.group(1), None
+            continue
+        m = _ELEM.match(ln)
+        if m:
+            cur, sec = [m.group(1), m.group(2), m.group(3), []], None
+            elems.append(cur)
+            continue
+        m = _LAYER.match(ln)
+        if m:
+            if sec and len(totals[sec]) < 6:
+                totals[sec].append(f'{m.group(1)} {m.group(3)}%')
+            elif cur and len(cur[3]) < 3:
+                cur[3].append(f'{m.group(1)} {m.group(3)}%')
+            continue
+        if '─[' in ln and ']' in ln:
+            tree.append(ln.strip())
+        if not ln.strip():
+            sec = None
+    out.append(f'#### stage {stage}, reduced level (names for set:, layers for scale:)')
+    for q, label in (('R', 'R'), ('C', 'ground C'), ('Cc', 'coupling C')):
+        if totals[q]:
+            out.append(f'- all {label} of the stage by layer: ' + ', '.join(totals[q]))
+    out += [f'- reduced tree: {x}' for x in tree[:3]]
+    rows = [e for e in elems if e[1] != 'Cc'] + [e for e in elems if e[1] == 'Cc']
+    for e in rows[:max_rows]:
+        out.append(f'- {e[0]} ({e[1]}) {e[2]}: ' + ', '.join(e[3]))
+    if len(rows) > max_rows:
+        out.append(f'- ... {len(rows) - max_rows} more elements (ask for `explain --stage {stage}` if you need them)')
+    if polygon:
+        rc, lines = run_now(root, ['explain', cfg_rel, '--stage', str(stage), '--mode', 'polygon', '--no-page'])
+        chain, node = [], None
+        head = next((ln.strip() for ln in lines if ln.startswith('net ') and 'shapes' in ln), '')
+        for ln in lines:
+            m = _re.match(r'^(\S+)\s+\(\d+ driver terminal', ln)
+            if m:
+                node = f'driver {m.group(1)}'
+                continue
+            m = _NODE.match(ln)
+            if m:
+                if chain:
+                    chain[-1] += f' -> {m.group(1)}'
+                node = m.group(1)
+                continue
+            m = _SHAPE.match(ln)
+            if m:
+                chain.append(f'- {m.group(1)} {m.group(2)} {m.group(3)}: {node or "driver"}')
+        out.append(f'#### stage {stage}, polygon level (shape names for set:, node names for insert between:)')
+        if head:
+            out.append(f'- {head}')
+        out.append('- chain driver -> receiver (shape, layer, R: node before -> node after):')
+        out += chain[:max_rows]
+        if len(chain) > max_rows:
+            out.append(f'- ... {len(chain) - max_rows} more shapes')
+    return out
+
+
+def prompt(root: Path, cfg_rel: str, kind: str, request: str, picks: List[dict], names: bool = True,
+           polygon: bool = True, fix: Optional[dict] = None) -> dict:
+    """the prompt text for an offline LLM: rules + the relevant guide part + facts of this project + the request.
+    kind: config (a run config) or whatif (a change file). picks: [{stage, net}] clicked in the GUI."""
+    g = _guide()
+    rules = _section(g, '## Rules for the LLM', '---')
+    cfg_text = (root / cfg_rel).read_text() if cfg_rel else ''
+    parts = ['You help write YAML input files for pexreduce, a tool that reduces post-layout RC of one event path.',
+             'Answer with ONE YAML file in a ```yaml block. ' + (
+                 'Its first lines are comments: `# file: <short_snake_case_name>` (a file name, e.g. stage3_m4_r1p3), '
+                 '`# question: ...`, `# names: ...` (where each name came from). ' if kind == 'whatif' else
+                 'Start it with a `# question:` comment; `name:` is the run name (letters, digits, _). ') +
+             'Then list your ASSUMPTIONS (anything not given below). Do not write anything else.', '', rules]
+    if kind == 'config':
+        parts += ['', _section(g, '### A1.', '### A2.'),
+                  '', f'## Example run config to start from (configs/{Path(cfg_rel).name}; keep its layout and keys)',
+                  '```yaml', cfg_text.rstrip(), '```']
+    else:
+        parts += ['', _section(g, '### A2.', '### A4.')]
+        st = stages(root, cfg_rel) if cfg_rel else dict(stages=[])
+        if st.get('stages'):
+            parts += ['', f'## Stages of this run (`explain --list`, config {cfg_rel}); copy names only from here',
+                      '| stage | net | driver | receivers | R max | R total | Cg | Cc |', '|---|---|---|---|---|---|---|---|']
+            for s in st['stages']:
+                fmt = lambda v, u: '' if v in (None, '') else f'{v:g} {u}'
+                parts.append(f"| {s['stage']} | {s['net']} | {s.get('driver', '')} | "
+                             f"{' '.join(s.get('receivers') or [])[:80]} | {fmt(s.get('R'), 'ohm')} | {fmt(s.get('Rt'), 'ohm')} | "
+                             f"{fmt(s.get('Cg'), 'fF')} | {fmt(s.get('Cc'), 'fF')} |")
+        ins = sorted(p for p in (root / 'configs' / 'whatif').rglob('*') if p.suffix.lower() in ('.sp', '.cdl'))
+        parts += ['', '## Levels (`mode:`)',
+                  '`mode: polygon` (one R per layer shape; node names NET:123), `mode: reduced` (a few R per net; '
+                  'nodes NET:drv, NET:t3, NET:<receiver instance>) or `mode: pi` (the simplest: one C1 - R - C2 per '
+                  'net). At the pi level the elements are R_<NET>_pi (driver to the path receiver), C_<NET>_drv_pi, '
+                  'C_<NET>_rx_pi and Cc_<A>__<B>; the only nodes are <NET>:drv and the path receiver pin '
+                  '<NET>:<instance> (or the output port). `scale` by layer works on every level (a pi value changes by '
+                  'its layer share).']
+        parts += ['', '## Several cases in one file (sweeps, alternatives)',
+                  'One change file may hold up to 20 cases, separated by a line `---`. Every case is a COMPLETE change '
+                  'file (repeat mode, scope, sim and every change; nothing is inherited from the case above) and starts '
+                  'with a `# case: <short label>` comment (the label of its row in the summary table). The `# file:` '
+                  'and `# question:` lines go once, at the top. Every case needs `sim: true` to be simulated. Use this '
+                  'whenever the request names several values or alternatives; never drop a value. Example, a series R '
+                  'swept over 1k and 3k:',
+                  '```yaml', '# file: stage3_soft_open_sweep', '# question: soft open at X:247, R = 1k / 3k',
+                  '# case: 1k', 'mode: polygon', 'scope: {stage: 3}', 'sim: true', 'insert:',
+                  '  - series: {element: R_X_M4_1, end: "X:247"}', '    netlist: |', '      .subckt rsoft a b',
+                  '      R1 a b 1k', '      .ends', '---', '# case: 3k', 'mode: polygon', 'scope: {stage: 3}',
+                  'sim: true', 'insert:', '  - series: {element: R_X_M4_1, end: "X:247"}', '    netlist: |',
+                  '      .subckt rsoft a b', '      R1 a b 3k', '      .ends', '```']
+        parts += ['', '## Inserts (a parallel or series R / C network)',
+                  'Write the R/C subckt INLINE with `netlist:` (preferred): a YAML `|` block holding SPICE text '
+                  '`.subckt NAME a b` ... `.ends`; only R and C lines; the ports are connected in order to the '
+                  '`between:` nodes (or, for `series:`, port 1 to the element side). Example, a 200 ohm pi with '
+                  '5 fF (2.5 fF at each end) in parallel between two nodes:',
+                  '```yaml', 'insert:', '  - between: ["RDEC_CLK1:247", "RDEC_CLK1:344"]', '    netlist: |',
+                  '      .subckt pi200 a b', '      R1 a b 200', '      C1 a 0 2.5f', '      C2 b 0 2.5f', '      .ends',
+                  '```',
+                  'In SERIES instead of parallel: `series: {element: E, end: "NODE"}` cuts element E at its end on '
+                  'node NODE (a node name from the name sheet, or end: 1 / 2) and puts the 2-port subckt in between, '
+                  'port a on the element side. Or `series: {node: N, move: [E1, ..]}` splits node N: the listed '
+                  'elements move to the new side. Example, a 10 kohm soft open where the chain enters R_X_M4_1:',
+                  '```yaml', 'insert:', '  - series: {element: R_X_M4_1, end: "X:247"}', '    netlist: |',
+                  '      .subckt r10k a b', '      R1 a b 10k', '      .ends', '```',
+                  'There is no other inline form (no `pi:`, `rc:`, `R:` keys). Alternatively reuse a file with '
+                  '`file:` (paths relative to the change file; a pasted change file is saved in '
+                  'configs/whatif/gui/) and override values with `values: {R1: 200}`.' + (' Files in this project:' if ins else '')]
+        for f in ins[:8]:
+            body = [ln.rstrip() for ln in f.read_text(errors='replace').splitlines() if ln.strip()][:12]
+            parts += ['', f'`{Path("..") / f.relative_to(root / "configs" / "whatif")}`:', '```', *body, '```']
+        ex = change_files(root)
+        ex.sort(key=lambda f: (not related(f, cfg_rel), f['path'].startswith('configs/whatif/gui/'), f['path']))
+        if ex:                                          # one written for this config first (its header names it)
+            parts += ['', f'## Example change file ({ex[0]["path"]}); copy its style', '```yaml', ex[0]['text'].rstrip(), '```']
+    if picks:
+        parts += ['', '## Selected in the GUI (the user clicked these)'] + \
+                 [f"- stage {p.get('stage')}: net {p.get('net', '')}" for p in picks]
+        if kind == 'whatif' and names and cfg_rel:
+            parts += ['', '## Names you may use for the selected stages (from the tool; copy, never invent)']
+            for p in picks[:4]:
+                parts += name_sheet(root, cfg_rel, int(p['stage']), polygon=polygon)
+            if len(picks) > 4:
+                parts.append(f'(names for the first 4 selected stages only)')
+    if fix:
+        parts += ['', '## Your previous answer (refused by the tool)', '```yaml', str(fix.get('text', '')).rstrip(), '```',
+                  '', '## What the tool said', '```', str(fix.get('error', '')).strip()[-3000:], '```',
+                  '', 'Fix ONLY what the tool refused; keep everything else as it was. Answer with the whole corrected '
+                  'file in one ```yaml block (keep its `# file:` line), then one line per change saying what you fixed.']
+    else:
+        parts += ['', '## The request', (request or '').strip() or '<describe what you want>']
+    if kind == 'whatif':
+        parts += ['', 'If you need element, shape or node names that are not listed above, do not guess: say which '
+                  '`explain --stage K [--mode polygon]` output you need, and stop.'
+                  + ('' if picks or fix else ' (Tip for the user: select stages in the GUI to include their names.)')]
+    return dict(text='\n'.join(parts), guide=bool(g))

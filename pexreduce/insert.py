@@ -1,17 +1,22 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """whatif netlist insertion: add a small R/C subckt (SPICE .sp or CDL) in parallel between two nodes, or in series
 at one end of an element / by splitting a node. The subckt is flattened into plain R and C elements, so every
 writer (reduced, polygon, full DSPF) handles it; only R and C are accepted.
 
-Spec (YAML `insert:` list; CLI --insert / --insert-series):
+Spec (YAML `insert:` list of the change file); the subckt is inline (`netlist:`, preferred) or a `file:`:
+  {between: [QN1:drv, XOB1.A], netlist: ".subckt pi a b\nR1 a b 200\nC1 a 0 2.5f\nC2 b 0 2.5f\n.ends"}
+      (in YAML write it as a block:  netlist: |  then the SPICE lines indented below)
   {file: extra.sp, subckt: par_rc, between: [QN1:drv, XOB1.A]}              # parallel; ports in subckt order
   {file: ser.sp,   subckt: ser50,  series: {element: R_QN1_M3_0, end: 2}}   # series at end 2 of an element
+  {file: ser.sp,   series: {element: R_QN1_M3_0, end: "QN1:62"}}          # end = the element's end at that node
   {file: ser.sp,   subckt: ser50,  series: {node: QN1:62, move: [R_QN1_Gate_1_0, R_QN1_Gate_1_2]}}   # split a node
   optional: values: {R1: 50, C1: 1f}  (override element values in the subckt), name: PREFIX (default INS<k>)
   Series: subckt port 1 goes to the element side (new node), port 2 stays on the original node.
 Node names: as printed by explain (polygon: QN1:62, XOB1/MM0:g; reduced: QN1:drv, QN1:XOB1), or aliases:
   NET:drv  (driver node; polygon: the first driver terminal)   INST.PIN (where the net of INST's pin PIN touches
   INST; polygon: its first device terminal)   0 / GND (ground).
-Full DSPF (--full, off by default): only DSPF/polygon node names and original DSPF element names exist there.
+Full DSPF (full: true, off by default): only DSPF/polygon node names and original DSPF element names exist there.
 """
 from __future__ import annotations
 import re
@@ -24,7 +29,22 @@ from .ir import Cap, Node, Res, spice_value
 # ------------------------------------------------------------------ subckt file
 def load_subckt(path, name: Optional[str] = None) -> dict:
     """-> {name, ports, elems: [(kind, ename, a, b, value)]}"""
-    raw = Path(path).read_text(errors='replace').splitlines()
+    return parse_subckt(Path(path).read_text(errors='replace'), name, str(path))
+
+
+def source(ins: dict, base_dir='.', k: int = 0) -> Tuple[Path, dict]:
+    """the subckt of one insert entry: inline `netlist:` text (path 'inline') or a `file:` -> (path, sub)"""
+    if ins.get('netlist'):
+        where = f'insert#{k} netlist' if k else 'insert netlist'
+        return Path('inline'), parse_subckt(str(ins['netlist']), ins.get('subckt'), where)
+    f = Path(ins['file'])
+    if not f.is_absolute() and not f.exists():
+        f = Path(base_dir) / f
+    return f, load_subckt(f, ins.get('subckt'))
+
+
+def parse_subckt(text: str, name: Optional[str] = None, path: str = 'netlist') -> dict:
+    raw = text.splitlines()
     lines: List[str] = []
     for ln in raw:
         s = ln.split('$')[0].split(';')[0].rstrip()          # CDL $-comments, ; comments
@@ -133,14 +153,22 @@ def parse_cli(items, series=False) -> List[dict]:
     return out
 
 
+def series_end(ckt, el, se: dict, cinfo=None, k: int = 0) -> int:
+    """series: {element: E, end: 1 | 2 | NODE} -> 1 or 2 (NODE = the end of E at that node)"""
+    end = se.get('end', 2)
+    if str(end) in ('1', '2'):
+        return int(end)
+    want = resolve_node(ckt, str(end), cinfo)
+    if want not in (el.n1, el.n2):
+        raise SystemExit(f"insert#{k}: series end {end} is not an end of {el.name} (its ends: 1 = {el.n1}, 2 = {el.n2})")
+    return 1 if want == el.n1 else 2
+
+
 def apply(ckt, inserts: List[dict], cinfo=None, base_dir='.') -> List[list]:
     """mutates ckt (a copy): adds the flattened subckts. -> table rows"""
     rows = []
     for k, ins in enumerate(inserts, 1):
-        f = Path(ins['file'])
-        if not f.is_absolute() and not f.exists():
-            f = Path(base_dir) / f
-        sub = load_subckt(f, ins.get('subckt'))
+        f, sub = source(ins, base_dir, k)
         pre = str(ins.get('name') or f'INS{k}')
         vals = {str(a).upper(): spice_value(str(v)) for a, v in (ins.get('values') or {}).items()}
         if 'between' in ins:
@@ -159,7 +187,7 @@ def apply(ckt, inserts: List[dict], cinfo=None, base_dir='.') -> List[list]:
                 el = next((e for e in list(ckt.res) + list(ckt.caps) if e.name == se['element']), None)
                 if el is None:
                     raise SystemExit(f"insert#{k}: no element {se['element']} at this level (see explain)")
-                end = int(se.get('end', 2))
+                end = series_end(ckt, el, se, cinfo, k)
                 old = el.n1 if end == 1 else el.n2
                 _add_node(ckt, new, old)
                 if end == 1:
@@ -273,14 +301,11 @@ def attach_points(ckt, inserts: List[dict], cinfo=None, base_dir='.') -> List[di
     """where each insert goes at this level (no change to ckt): [{label, par: (n1, n2) | ser: node, sub, file}]"""
     out = []
     for k, ins in enumerate(inserts, 1):
-        f = Path(ins['file'])
-        if not f.is_absolute() and not f.exists():
-            f = Path(base_dir) / f
-        sub = load_subckt(f, ins.get('subckt'))
+        f, sub = source(ins, base_dir, k)
         vals = {str(a).upper(): spice_value(str(v)) for a, v in (ins.get('values') or {}).items()}
         sub = dict(sub, elems=[(kd, en, a, b, vals.get(en.upper(), v)) for kd, en, a, b, v in sub['elems']])
         pre = str(ins.get('name') or f'INS{k}')
-        d = dict(k=k, prefix=pre, file=str(f), sub=sub)
+        d = dict(k=k, prefix=pre, file=str(f), sub=sub, netlist=ins.get('netlist'))
         if 'between' in ins:
             ns = [resolve_node(ckt, r, cinfo) for r in ins['between']]
             d['par'] = (ns[0], ns[-1])
@@ -291,8 +316,9 @@ def attach_points(ckt, inserts: List[dict], cinfo=None, base_dir='.') -> List[di
                 el = next((e for e in list(ckt.res) + list(ckt.caps) if e.name == se['element']), None)
                 if el is None:
                     raise SystemExit(f"insert#{k}: no element {se['element']} at this level (see explain)")
-                d['ser'] = el.n1 if int(se.get('end', 2)) == 1 else el.n2
-                d['label'] = f"{pre} series {f.name}:{sub['name']} at {el.name} end {int(se.get('end', 2))} ({_short(sub)})"
+                end = series_end(ckt, el, se, cinfo, k)
+                d['ser'] = el.n1 if end == 1 else el.n2
+                d['label'] = f"{pre} series {f.name}:{sub['name']} at {el.name} end {end} ({_short(sub)})"
             else:
                 d['ser'] = resolve_node(ckt, se['node'], cinfo)
                 d['label'] = f"{pre} series {f.name}:{sub['name']}, node split ({_short(sub)})"

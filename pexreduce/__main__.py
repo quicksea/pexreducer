@@ -1,39 +1,42 @@
-"""pexreduce command line.
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
+"""pexreduce command line. Everything that describes an experiment is in YAML: the run config (run, explain) and
+the change file (whatif). The command line only picks what to do in this call.
 
-  python3 -m pexreduce run CONFIG.yaml [--tol 0.3 [0.1 ...]] [--events A41 ...] [--no-verify] [--jobs N]
-  python3 -m pexreduce explain CONFIG.yaml [--list | --stage K.. | --inst I.. | --net N.. | --element NAME ..] [--lines FILE]
-        [--mode reduced|polygon] [--canvas]
-  python3 -m pexreduce whatif CONFIG.yaml [--stage K.. --inst I.. --net N.. | --scope path] [--mode reduced|polygon]
-        [--scale M4.R=0.8 .. [--element E ..]] [--set NAME=V NAME*F ..] [--dev [PAT.]PARAM=V .. [--dev-type nmos|pmos]
-        [--dev-out]] [--insert F@N1,N2 ..] [--insert-series F@ELEM#END ..] [--changes FILE.yaml]
-        [--sim [--each] [--full]]
+  python3 -m pexreduce run CONFIG.yaml [--events A41 ...] [--no-verify]
+  python3 -m pexreduce explain CONFIG.yaml [--list | --stage K.. | --inst I.. | --net N.. | --element NAME ..]
+        [--mode reduced|polygon] [--event E] [--tol T] [--lines FILE]
+  python3 -m pexreduce whatif CONFIG.yaml --changes FILE.yaml [--check]
+  python3 -m pexreduce draw-cdl CDL --top TOP [--trigger PIN] [--static PIN=0 ...] [--out DIR] [--level gate|transistor]
+  python3 -m pexreduce gui [--port 8765] [--root DIR] [--no-browser]
+  python3 -m pexreduce selftest            (seconds, no simulator: code imports, GUI starts and is safe)
   explain / whatif write one HTML page per call: runs/<name>/report/explain/ (history: index.html); --no-page: none
-  python3 -m pexreduce draw-cdl CDL --top TOP [--trigger PIN] [--static PIN=0 ...] [--out DIR] [--level gate|transistor] [--canvas [--svg-only]]
 """
 import argparse
+from ._about import STAMP, __url__
 import sys
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog='pexreduce')
+    ap.add_argument('--version', action='version', version=f'{STAMP}\n{__url__}')
     sub = ap.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('run', help='reduce + verify as described by a YAML config')
     r.add_argument('config')
-    r.add_argument('--tol', type=float, nargs='+', help='override reduce.tol')
     r.add_argument('--events', nargs='+', help='only these event names')
-    r.add_argument('--no-verify', action='store_true', help='write netlists only, no simulation')
-    r.add_argument('--jobs', type=int, help='parallel simulations')
-    d = sub.add_parser('draw-cdl', help='gate-level drawing of a pre-layout CDL (SVG/HTML; --canvas: Analog Canvas)')
+    r.add_argument('--no-verify', action='store_true', help='write netlists only, no simulation (same as --sim none)')
+    r.add_argument('--sim', help='levels to simulate and compare, overriding the YAML levels: section; comma list of '
+                   'dspf,pathcut,polygon,reduced,pi,cdl or none (comparing needs dspf)')
+    r.add_argument('--netlists', help='levels to write, overriding the YAML: comma list of pathcut,polygon,pi '
+                   '(dspf, reduced and cdl are always there; a simulated level is always written)')
+    d = sub.add_parser('draw-cdl', help='gate-level drawing of a pre-layout CDL (SVG/HTML)')
     d.add_argument('cdl')
     d.add_argument('--top', required=True, help='top subckt name')
     d.add_argument('--trigger', help='order the columns from this input pin')
     d.add_argument('--static', nargs='*', default=[], metavar='PIN=0|1', help='show these inputs as tied labels')
     d.add_argument('--out', help='output folder (default: runs/cdl_<TOP>)')
-    d.add_argument('--canvas', action='store_true', help='write an Analog Canvas project instead of SVG/HTML')
-    d.add_argument('--svg-only', action='store_true', help='(--canvas) skip the PNG')
     d.add_argument('--level', choices=['gate', 'transistor'], default='gate',
                    help='transistor: add one transistor-level document per cell instance')
-    d.add_argument('--version', help='pin the canvas release (must match the editor)')
     e = sub.add_parser('explain', help='layer Pareto + original DSPF lines of reduced R/C/Cc')
     e.add_argument('config')
     e.add_argument('--event', help='event name (default: the first)')
@@ -44,39 +47,68 @@ def main(argv=None) -> int:
     e.add_argument('--inst', nargs='+', help='the segment(s) driven by these cell instances, e.g. XRB1')
     e.add_argument('--element', nargs='+', help='reduced element name(s), e.g. R_RDEC_CLK2_XWN42')
     e.add_argument('--lines', metavar='FILE', help='write the contributing DSPF lines to FILE')
-    e.add_argument('--mode', choices=['reduced', 'polygon'], default='reduced',
-                   help='reduced: layer Pareto per reduced element (default); polygon: shape chain + layout drawing')
-    e.add_argument('--canvas', action='store_true', help='also write an Analog Canvas document of the segment (ASCII/SVG drawings are always written)')
+    e.add_argument('--mode', choices=['reduced', 'polygon', 'pi'], default='reduced',
+                   help='reduced: layer Pareto per reduced element (default); polygon: shape chain + layout drawing; '
+                        'pi: the C1-R-C2 of each stage and what it is made of')
     e.add_argument('--no-page', action='store_true', help='do not write the HTML page of this call')
-    w = sub.add_parser('whatif', help='scale layer R/C locally inside one net/segment and see the reduced R/C change')
+    w = sub.add_parser('whatif', help='local R/C and MOSFET changes from a change file, optionally simulated')
     w.add_argument('config')
-    w.add_argument('--event')
-    w.add_argument('--tol', type=float)
-    w.add_argument('--stage', type=int, nargs='+', help='path stage(s) k (output net; MOSFETs: its driver cell)')
-    w.add_argument('--inst', nargs='+', help='cell instance(s): the net(s) they drive; MOSFETs: all devices of the cell')
-    w.add_argument('--net', nargs='+', help='net name(s)')
-    w.add_argument('--scope', choices=['path'], help='path: every net of the event path')
-    w.add_argument('--mode', choices=['reduced', 'polygon'], help='level to change and simulate (default: reduced)')
-    w.add_argument('--scale', nargs='+', metavar='LAYER.R|LAYER.C=F', help='layer factors, e.g. M4.R=0.8 M3.C=1.2')
-    w.add_argument('--element', nargs='+', help='limit --scale to these elements (layer change inside an element)')
-    w.add_argument('--set', nargs='+', metavar='NAME=V|NAME*F', help='element values, e.g. R_QN1_XOB1=200 C_QN1_drv*0.8')
-    w.add_argument('--dev', nargs='+', metavar='[PATTERN.]PARAM=V',
-                   help='MOSFET parameters: NFIN NF M DELVTRAND IDS0MULT U0MULT; V, *F or +D; e.g. IDS0MULT=0.9 '
-                        'MM0*.DELVTRAND=+0.02 XOB1/MM0@2.NFIN=3')
-    w.add_argument('--dev-type', choices=['nmos', 'pmos'], help='--dev: only this type')
-    w.add_argument('--dev-out', action='store_true', help="--dev: only devices on the stage's output net (drain/source)")
-    w.add_argument('--insert', nargs='+', metavar='FILE[:SUBCKT]@N1,N2',
-                   help='add an R/C subckt (.sp or CDL) between nodes (parallel path); e.g. par.sp@QN1:drv,XOB1.A')
-    w.add_argument('--insert-series', nargs='+', metavar='FILE[:SUBCKT]@ELEMENT[#END]',
-                   help='add a 2-port R/C subckt in series at one end of an element (default end 2)')
-    w.add_argument('--changes', metavar='FILE.yaml', help='several changes from a YAML file (see pexreduce/whatif.py)')
-    w.add_argument('--sim', action='store_true', help='also re-simulate (base vs what-if, same stimulus)')
-    w.add_argument('--each', action='store_true', help='--sim: also each scope unit alone (delay split by stage)')
-    w.add_argument('--full', action='store_true', help='--sim, MOSFET-only changes: also simulate the full DSPF (slow)')
+    w.add_argument('--changes', metavar='FILE.yaml', required=True,
+                   help='the change file: scope, scale / set / devices / insert, sim, each, full, event, tol, exact '
+                        '(see pexreduce/whatif.py and configs/whatif/)')
+    w.add_argument('--check', action='store_true', help='show what would change; never simulate (even with sim: true)')
+    w.add_argument('--case', type=int, help=argparse.SUPPRESS)      # internal: one case of a multi-case file
     w.add_argument('--no-page', action='store_true', help='do not write the HTML page of this call')
-    w.add_argument('--exact', action='store_true', help='re-reduce from the scaled DSPF instead (topology may change)')
-    w.add_argument('--all', action='store_true', help='list unchanged elements of the net too')
+    g = sub.add_parser('gui', help='local web app over these commands (127.0.0.1 only)')
+    g.add_argument('--port', type=int, default=8765)
+    g.add_argument('--root', default='.', help='project folder (has configs/); default: the current folder')
+    g.add_argument('--no-browser', action='store_true', help='do not open a browser')
+    ck = sub.add_parser('check', help='check a run config without running it: YAML, the loader, referenced files, '
+                        'unknown keys (the GUI Check button)')
+    ck.add_argument('config')
+    st = sub.add_parser('selftest', help='a few seconds, no simulator: every module imports, the GUI starts and is safe')
+    st.add_argument('--root', default='.', help='project folder (has configs/); default: the current folder')
+    st.add_argument('--adapter', metavar='FILE', help='port check: read this extracted netlist and check what the tool '
+                    'needs from it (docs/PORT_HANDOFF.md)')
+    st.add_argument('--format', default='xact-dspf', help='with --adapter: the input.format (reader) to use')
+    st.add_argument('--profile', help='with --adapter: a PDK profile (layer_names applied)')
+    st.add_argument('--sim', metavar='BACKEND', help='port check: run the one-inverter deck with this simulator backend '
+                    'and compare with the Spectre reference')
+    st.add_argument('--models', default='models/7nm_TT.pm', help='with --sim: the ASAP7 model file')
+    st.add_argument('--sim-path', help='with --sim: the simulator executable (as simulator.path in a config)')
+    st.add_argument('--record', action='store_true', help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.cmd == 'check':
+        from pathlib import Path as _P
+        from .gui import project
+        f = _P(a.config).resolve()
+        if not f.is_file():
+            sys.exit(f'{a.config}: no such file')
+        r = project.check_text(f.parent, f.name, f.read_text(), where=f.parent, new=False)
+        if not r['ok']:
+            print(f'{a.config}: REFUSED: {r["error"]}')
+            return 1
+        i = r['info']
+        print(f'{a.config}: OK  name {i["name"]}; events {", ".join(i["events"])}; trigger {i["trigger"]}; '
+              f'output {i["output_dir"]}')
+        for w in r['warnings']:
+            print(f'  warning: {w}')
+        missing = [w for w in r['warnings'] if w.startswith(('input.netlist not found', 'simulator.includes'))]
+        if missing:
+            print(f'{a.config}: NOT RUNNABLE: {missing[0]}')
+            return 1
+        return 0
+    if a.cmd == 'selftest':
+        from . import portcheck
+        if a.adapter:
+            return portcheck.adapter(a.adapter, a.format, a.profile)
+        if a.sim:
+            return portcheck.simulator(a.sim, a.models, a.record, a.sim_path)
+        from . import selftest
+        return selftest.main(a.root)
+    if a.cmd == 'gui':
+        from .gui import server
+        return server.main(a.root, a.port, not a.no_browser)
     if a.cmd in ('explain', 'whatif'):
         from . import report
         if a.no_page:
@@ -97,45 +129,38 @@ def main(argv=None) -> int:
         from pathlib import Path
         static = {k: int(v) for k, v in (x.split('=', 1) for x in a.static)}
         out = Path(a.out) if a.out else Path('runs') / f'cdl_{a.top}'
-        if not a.canvas:                                   # default: SVG/HTML, pure Python
-            from .emit import svg_schem
-            rep = svg_schem.draw_cdl(a.cdl, a.top, out, trigger=a.trigger, static=static, level=a.level)
-            print(f"{rep['cells']} cells, {rep['cell_pages']} transistor-level pages, {len(rep['issues'])} overlaps; "
-                  f"inputs {rep['inputs']}, outputs {rep['outputs']}")
-            for w in rep.get('warnings', []):
-                print('  warning:', w)
-            print('  ->', rep['index'])
-            return 0
-        from .emit import canvas_cli, canvas_gate
-        why = canvas_cli.available()
-        if why:
-            sys.exit(f'draw-cdl --canvas: {why}')
-        rep = canvas_gate.draw_cdl(a.cdl, a.top, out, 'canvas_cdl', trigger=a.trigger, static=static,
-                                   version=a.version, svg_only=a.svg_only, level=a.level)
-        n = len(rep.get('overlaps') or [])
-        print(f"{'clean' if n == 0 else f'{n} overlaps remain'} after {rep.get('attempts')} attempt(s); "
-              f"{rep.get('cells')} cells, levels {rep.get('levels')}; {rep.get('transistor_docs', 0)} transistor-level documents; "
-              f"inputs {rep.get('inputs')}, outputs {rep.get('outputs')}")
-        if rep.get('error'):
-            print('  error:', str(rep['error'])[:400])
+        from .emit import svg_schem
+        rep = svg_schem.draw_cdl(a.cdl, a.top, out, trigger=a.trigger, static=static, level=a.level)
+        print(f"{rep['cells']} cells, {rep['cell_pages']} transistor-level pages, {len(rep['issues'])} overlaps; "
+              f"inputs {rep['inputs']}, outputs {rep['outputs']}")
         for w in rep.get('warnings', []):
             print('  warning:', w)
-        print('  ->', rep.get('workspace'))
+        print('  ->', rep['index'])
         return 0
     from . import run as R
     import yaml
     from pathlib import Path
     over = {}
-    if a.tol:
-        over['reduce'] = {'tol': a.tol}
-    if a.jobs:
-        over['simulator'] = {'jobs': a.jobs}
     if a.events:
         allev = yaml.safe_load(Path(a.config).read_text()).get('events', [])
         over['events'] = [e for e in allev if str(e.get('name')) in set(a.events)]
         if not over['events']:
             sys.exit(f'no event named {a.events} in {a.config}')
-    return R.main(a.config, over, verify=False if a.no_verify else None)
+    from .config import LEVELS
+    lv = {}
+    for opt, field in ((a.netlists, 'netlist'), ('none' if a.no_verify else a.sim, 'sim')):
+        if opt is None:
+            continue
+        names = [x.strip().lower() for x in opt.split(',') if x.strip() and x.strip().lower() != 'none']
+        bad = [x for x in names if x not in LEVELS]
+        if bad:
+            sys.exit(f"--{'sim' if field == 'sim' else 'netlists'}: unknown level(s) {', '.join(bad)}; "
+                     f"allowed: {', '.join(LEVELS)}, none")
+        for k in LEVELS:
+            lv.setdefault(k, {})[field] = k in names
+    if lv:
+        over['levels'] = lv
+    return R.main(a.config, over)
 
 
 def _dispatch(a) -> int:

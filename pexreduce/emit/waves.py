@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Path waterfall and neighbour waveform charts (full-DSPF simulation, pure-Python SVG).
 
 pick()       which nets to show and which full-DSPF node to save for each:

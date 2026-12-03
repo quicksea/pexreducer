@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """State initialization (nodeset / ic) resolved against a circuit.
 
 Spec (config `init:`):

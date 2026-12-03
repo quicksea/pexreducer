@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """explain --mode polygon: the selected segment at the polygon level (one R per layer shape, with position).
 
   chain  : the shapes from the driver pin to the path receiver pin (least-resistance path), each with layer, R,

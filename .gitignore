@@ -1,4 +1,12 @@
 runs/
+trash/
+cmd.log
 __pycache__/
 *.pyc
 *.pkl
+*.egg-info/
+build/
+dist/
+configs/.gui_*
+demo_case/
+configs/whatif/gui/

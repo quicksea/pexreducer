@@ -239,6 +239,28 @@ def svg_img(path: Path, alt, max_h=None):
             f'<figcaption>{E(alt)} · <a href="{E(str(rel))}" target="_blank">open full size</a></figcaption></figure>')
 
 
+def waterfall_block(run):
+    """the run report's path waterfall (full DSPF) + the largest step on the critical chain, read from the SVG"""
+    f = next(iter(sorted((ROOT / 'runs' / run).glob('*/waves/waterfall.svg'))), None)
+    if f is None:
+        return ''
+    txt = f.read_text()
+    names = re.findall(r'<text x="10" y="[\d.]+" font-size="11" fill="#191919"( font-weight="700")?>([^<]+)<title>', txt)
+    vals = re.findall(r'>([\d.]+) ps<tspan fill="#666666" font-weight="400">([^<]*)</tspan>', txt)
+    best = None
+    for (bold, net), (_, step) in zip(names, vals):
+        m = re.match(r' \(\+([\d.]+) from (.+)\)', step)
+        if bold and m and (best is None or float(m.group(1)) > best[0]):
+            best = (float(m.group(1)), m.group(2), net)
+    note = (f' On this run the largest step on the critical chain is <b>{best[1]} → {E(best[2])}: '
+            f'{best[0]:.1f} ps</b>. That is the stage the explain and what-if steps below look at.') if best else ''
+    return ('<h3>Where the time goes: path waterfall</h3>'
+            '<p>From the same run report. Each row is one net of the path, simulated with the full DSPF; the dot is its '
+            '50 % crossing, the number on the right is the time after the trigger and, in brackets, the step from the '
+            'input that switched it. Bold rows with a bar are the critical chain to the slowest output.' + note + '</p>'
+            + svg_img(f, 'Path waterfall (full DSPF), from the run report'))
+
+
 def svg_focus(path: Path, alt):
     """a large drawing at its natural size in a scroll box that opens centred on the red highlight boxes"""
     if not path or not path.exists():
@@ -358,25 +380,30 @@ def dumbbell_chart(rows, title, unit='ps', width=640):
 
 
 def pipeline_svg(full, lv, uid='p'):
-    """DSPF -> path cut -> polygon -> reduced, with R counts and worst errors of one run"""
+    """DSPF -> path cut -> polygon -> reduced -> pi, with R counts and worst errors of one run"""
     boxes = [('Full DSPF', full['R'], 'reference', '#5b6478'),
              ('Path cut', lv.get('pathcut', {}).get('R'), lv.get('pathcut', {}).get('worst_err%'), BLUE),
              ('Polygon', lv.get('polygon', {}).get('R'), lv.get('polygon', {}).get('worst_err%'), BLUE),
-             ('Reduced (tol 0.3)', lv.get('0.3', {}).get('R'), lv.get('0.3', {}).get('worst_err%'), ORANGE)]
-    sub = ['every extracted R / C', 'only the event path (exact)', 'one R per layer shape', 'a few R per net']
-    W, bw, bh = 980, 200, 104
+             ('Reduced (tol 0.3)', lv.get('0.3', {}).get('R'), lv.get('0.3', {}).get('worst_err%'), ORANGE),
+             ('Pi (simplest)', lv.get('pi', {}).get('R'), lv.get('pi', {}).get('worst_err%'), ORANGE)]
+    boxes = [b for b in boxes if b[0] != 'Pi (simplest)' or b[1]]
+    sub = ['every extracted R / C', 'only the event path (exact)', 'one R per layer shape', 'a few R per net',
+           'one C1-R-C2 per net (info)']
+    W, bh = 980, 104
+    gap = W // len(boxes)
+    bw = gap - 34
     el = []
     for i, (name, r, err, col) in enumerate(boxes):
-        x = 10 + i * 245
+        x = 10 + i * gap
         el.append(f'<rect x="{x}" y="10" width="{bw}" height="{bh}" rx="10" fill="#fff" stroke="{col}" stroke-width="2.5"/>')
-        el.append(_t(x + bw / 2, 34, name, 15, 'middle', INK, '700'))
+        el.append(_t(x + bw / 2, 34, name, 15 if len(boxes) < 5 else 14, 'middle', INK, '700'))
         el.append(_t(x + bw / 2, 62, f'{int(r):,} R' if r else '–', 22, 'middle', col, '700'))
-        el.append(_t(x + bw / 2, 82, sub[i], 11, 'middle', INK2))
+        el.append(_t(x + bw / 2, 82, sub[i], 11 if len(boxes) < 5 else 10, 'middle', INK2))
         e = err if err == 'reference' else (f'worst error {float(err):.3f} %' if err not in (None, '') else '')
         el.append(_t(x + bw / 2, 101, e, 11, 'middle', INK, '600'))
-        if i < 3:
+        if i < len(boxes) - 1:
             ax = x + bw + 6
-            el.append(f'<path d="M{ax},{10 + bh / 2} h28" stroke="{INK2}" stroke-width="2.5" marker-end="url(#ah{uid})"/>')
+            el.append(f'<path d="M{ax},{10 + bh / 2} h{gap - bw - 14}" stroke="{INK2}" stroke-width="2.5" marker-end="url(#ah{uid})"/>')
     defs = (f'<defs><marker id="ah{uid}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">'
             f'<path d="M0,0 L10,5 L0,10 z" fill="{INK2}"/></marker></defs>')
     return f'<svg class="chart wide" viewBox="0 0 {W} 124" width="{W}" height="124" role="img" aria-label="reduction levels">{defs}{"".join(el)}</svg>'
@@ -494,21 +521,27 @@ def build():
         s.append(step_head(n, 'Reduce the DSPF and verify every level', 'run'))
         s.append(cmd_block(f'python3 -m pexreduce run {cfg}'))
         s.append(lens('The tool simulates the circuit with ideal wires to find which nets switch in this event, keeps '
-                      'only the event path (path cut), then builds two smaller RC levels. Every level is simulated '
-                      'against the full DSPF with the same stimulus; the error must stay below 5 %.',
+                      'only the event path (path cut), then builds smaller RC levels: polygon, reduced and pi (one '
+                      'C1-R-C2 per net). Every level is simulated against the full DSPF with the same stimulus; the '
+                      'error must stay below 5 %. Pi and the CDL (the pre-layout netlist, no RC: how much the wiring '
+                      'adds) are information only. Which levels run is set by <code>levels:</code> in the config.',
                       'The level table and the worst error per level. In the browser: '
                       f'<code>runs/{run}/report/index.html</code> (levels, netlists, schematics, stage table).'))
         s.append(pipeline_svg(full, lv, st['key']))
         head = ['level', 'R', 'C (ground)', 'Cc (coupling)', 'MOSFET', 'worst error vs full', 'status']
         rows = [['full DSPF', f'{full["R"]:,}', f'{full["C"]:,}', f'{full["Cc"]:,}', full['MOSFET'], 'reference', '']]
-        for k, name in (('pathcut', 'path cut'), ('polygon', 'polygon'), ('0.3', 'reduced, tol 0.3')):
+        for k, name in (('pathcut', 'path cut'), ('polygon', 'polygon'), ('0.3', 'reduced, tol 0.3'),
+                        ('pi', 'pi (simplest)'), ('cdl', 'CDL, no RC')):
             r = lv.get(k)
             if r:
+                mark = {'PASS': '✔ ', 'INFO': 'ℹ '}.get(r['status'], '✘ ')
                 rows.append([name, f'{int(r["R"]):,}', f'{int(r["C"]):,}', f'{int(r["Cc"]):,}', r['MOSFET'],
-                             f'{float(r["worst_err%"]):.3f} %', ('✔ ' if r['status'] == 'PASS' else '✘ ') + r['status']])
+                             f'{float(r["worst_err%"]):.3f} %', mark + r['status']])
         s.append(tbl(head, rows, 'levels', num_cols=(1, 2, 3, 4, 5)))
-        s.append(hbar_chart([(r[0], float(r[1].replace(',', ''))) for r in rows], 'Resistors per level (log scale)',
+        s.append(hbar_chart([(r[0], float(r[1].replace(',', ''))) for r in rows if float(r[1].replace(',', '')) > 0],
+                            'Resistors per level (log scale)',
                             'R', BLUE, 620, '{:,.0f}', log=True))
+        s.append(waterfall_block(run))
         # ---- step: explain reduced
         n += 1
         c = find_call(run, 'explain', 'reduced', st['stage'])

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """HTML reports (pure Python, no external files).
 
   runs/<name>/report/index.html            run report: commands, levels table (netlists, sims, R/Cg/Cc/MOSFET,
@@ -9,6 +11,7 @@ explain / whatif record structured findings with table(...) / note(...) while th
 console text and calls finish(...), which writes the page (with the drawings it produced) and updates the history.
 """
 from __future__ import annotations
+from ._about import STAMP
 import html
 import io
 import json
@@ -19,7 +22,8 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-CSS = """
+CSS = """footer.about { margin:28px 0 8px; font-size:11px; color:#888; }
+
 body{font-family:system-ui,sans-serif;margin:24px;max-width:1300px;color:#222}
 h1{font-size:20px;margin-bottom:4px} h2{font-size:16px;margin-top:28px;border-bottom:1px solid #ccc}
 h3{font-size:14px;margin-bottom:4px}
@@ -64,7 +68,8 @@ def table_html(head, rows) -> str:
 
 def _doc(title, body) -> str:
     return (f'<!DOCTYPE html><html><head><meta charset="utf-8"><title>{_e(title)}</title>'
-            f'<style>{CSS}</style></head><body>\n{body}\n</body></html>\n')
+            f'<style>{CSS}</style></head><body>\n{body}\n'
+            f'<footer class="about">{_e(STAMP)}</footer></body></html>\n')
 
 
 def rel(target, frm_dir) -> str:
@@ -83,6 +88,7 @@ class Page:
         self.blocks: List[tuple] = []     # ('table', title, head, rows, note) | ('note', text)
         self.metrics: dict = {}           # whatif: {metric: (base, new)}
         self.changes = ''                 # whatif: one-line change summary
+        self.extra: dict = {}             # more history fields (multi-case what-if: group_id, cases)
 
 
 REC: Optional[Page] = None
@@ -136,8 +142,12 @@ def finish(argv: List[str], console: str, rc: int) -> Optional[Path]:
     slug = re.sub(r'[^A-Za-z0-9_+-]+', '_', f'{p.kind}_{p.mode}_{p.what}')[:60].strip('_')
     page = d / f'{stamp}_{slug}.html'
     k = 2
-    while page.exists():
-        page = d / f'{stamp}_{slug}_{k}.html'; k += 1
+    while True:                                  # claim the name atomically (parallel cases)
+        try:
+            open(page, 'x').close()
+            break
+        except FileExistsError:
+            page = d / f'{stamp}_{slug}_{k}.html'; k += 1
     cmd = 'pexreduce ' + ' '.join(argv)
     body = [f'<h1>{_e(p.kind)}{" (" + _e(p.mode) + ")" if p.mode else ""}: {_e(p.what or "")}</h1>',
             f'<div class="muted">{_e(time.strftime("%Y-%m-%d %H:%M:%S"))} · event {_e(p.event)} · exit {rc} · '
@@ -167,19 +177,41 @@ def finish(argv: List[str], console: str, rc: int) -> Optional[Path]:
         body.append('<h2>Files</h2><ul>' + ''.join(f'<li><a href="{_e(rel(f, d))}">{_e(f)}</a></li>' for f in files) + '</ul>')
     body.append(f'<h2>Console output</h2><details open><summary>full text</summary><pre>{_e(console)}</pre></details>')
     page.write_text(_doc(f'{p.kind} {p.what}', '\n'.join(body)))
-    hist = d / 'history.json'
-    H = json.loads(hist.read_text()) if hist.exists() else []
-    H.append(dict(time=time.strftime('%Y-%m-%d %H:%M:%S'), kind=p.kind, mode=p.mode, what=p.what, event=p.event,
-                  cmd=cmd, headline=p.headline, page=page.name, rc=rc, changes=p.changes,
-                  metrics={k: list(v) for k, v in p.metrics.items()}))
-    hist.write_text(json.dumps(H, indent=1))
-    history_index(d, H)
+    entry = dict(time=time.strftime('%Y-%m-%d %H:%M:%S'), kind=p.kind, mode=p.mode, what=p.what, event=p.event,
+                 cmd=cmd, headline=p.headline, page=page.name, rc=rc, changes=p.changes,
+                 metrics={k: list(v) for k, v in p.metrics.items()}, **p.extra)
+    if os.environ.get('PEXREDUCE_GROUP'):                 # one case of a multi-case what-if
+        entry['group'] = os.environ['PEXREDUCE_GROUP']
+    with history_lock(d):                                 # parallel cases finish at the same time
+        hist = d / 'history.json'
+        H = json.loads(hist.read_text()) if hist.exists() else []
+        H.append(entry)
+        tmp = hist.with_name(f'history.json.{os.getpid()}')
+        tmp.write_text(json.dumps(H, indent=1))
+        tmp.replace(hist)
+        history_index(d, H)
     return page
 
 
+class history_lock:
+    """an exclusive lock on <dir>/history.lock while history.json is read and rewritten"""
+    def __init__(self, d: Path):
+        self.f = open(Path(d) / 'history.lock', 'w')
+
+    def __enter__(self):
+        import fcntl
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        import fcntl
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
 def history_index(d: Path, H: list) -> None:
-    rows = [[h['time'], h['kind'], h.get('mode', ''), h.get('what', ''), h.get('headline', ''),
-             link(h['page'], 'open'), h['cmd']] for h in reversed(H)]
+    rows = [[h['time'], h['kind'] + (' (case)' if h.get('group') else ''), h.get('mode', ''), h.get('what', ''),
+             h.get('headline', ''), link(h['page'], 'open'), h['cmd']] for h in reversed(H)]
     body = ['<h1>explain / whatif history</h1>',
             '<div class="muted"><a href="../index.html">run report</a> · newest first · one page per call</div>',
             table_html(['time', 'kind', 'mode', 'scope', 'headline', 'page', 'command'], rows)]
@@ -234,9 +266,8 @@ def run_report(out: Path, cfg: dict, argv: List[str], events: List[dict], total_
         f'pexreduce explain {cfg_src} --list',
         f'pexreduce explain {cfg_src} --stage 1 2 3            # reduced mode: layer Pareto + RC drawing per stage',
         f'pexreduce explain {cfg_src} --stage 3 --mode polygon  # shape chain, RC schematic, layout',
-        f'pexreduce whatif  {cfg_src} --stage 3 --scale M4.R=0.8 M4.C=1.2 --sim',
-        f'pexreduce whatif  {cfg_src} --stage 3 --dev IDS0MULT=0.9 --sim',
-        f'pexreduce whatif  {cfg_src} --changes my_changes.yaml'])) + '</pre>')
+        f'pexreduce whatif  {cfg_src} --changes my_change.yaml   # scope, scale / set / devices / insert, sim: true',
+        f'pexreduce whatif  {cfg_src} --changes my_change.yaml --check   # what would change, no simulation'])) + '</pre>')
     body.append(f'<p>config: <a href="{_e(rel(cfgp, d))}">config.resolved.yaml</a> · netlist '
                 f'<code>{_e(cfg["input"]["netlist"])}</code> (top {_e(cfg["input"]["top"])}) · corner '
                 f'{_e(", ".join(Path(i).name for i in sim["includes"]))}, '
@@ -253,7 +284,9 @@ def run_report(out: Path, cfg: dict, argv: List[str], events: List[dict], total_
         for lv in ev['levels']:
             rows.append([lv['level'], lv['R'], lv['Cg'], lv['Cc'], lv['MOSFET'],
                          (f"{lv['worst']}%" if lv.get('worst') not in (None, '') else ''), lv.get('status', ''),
-                         link(rel(lv['netlist'], d), Path(lv['netlist']).name) if lv.get('netlist') else '',
+                         (_Raw(f'<code title="large file: open it in your editor">{_e(lv["netlist"])}</code>')
+                          if lv['level'] == 'full DSPF' else link(rel(lv['netlist'], d), Path(lv['netlist']).name))
+                         if lv.get('netlist') else '',
                          link(rel(lv['sim'], d), 'sim dir') if lv.get('sim') and Path(lv['sim']).exists() else '',
                          f"{lv['time_s']:.1f} s" if lv.get('time_s') is not None else ''])
         body.append(table_html(['level', 'R', 'Cg', 'Cc', 'MOSFET', 'worst err', 'status', 'netlist', 'simulation',
@@ -301,11 +334,23 @@ def run_report(out: Path, cfg: dict, argv: List[str], events: List[dict], total_
         body.append('</ul>')
         if ev.get('stages'):
             body.append('<h3>Stages (for explain / whatif --stage K)</h3>' + table_html(
-                ['stage', 'segment', 'driver cell', 'R max (driver→receiver)', 'Cg', 'Cc', 'elements'],
-                [[s['stage'], ', '.join(s['ids']) or s['net'], s.get('cell', ''), s.get('R', ''), s.get('Cg', ''),
+                ['stage', 'segment', 'driver cell', 'R max (driver→receiver)', 'R total (sum)', 'Cg', 'Cc', 'elements'],
+                [[s['stage'], ', '.join(s['ids']) or s['net'], s.get('cell', ''), s.get('R', ''), s.get('Rt', ''), s.get('Cg', ''),
                   s.get('Cc', ''), s.get('n', '')] for s in ev['stages']]))
     body.append(f'<h2>4. Explain / what-if pages</h2><p><a href="{_e(rel(hist, d))}">history of explain and whatif '
                 f'calls</a> (one page per call, newest first; grows as you work interactively)</p>')
     p = d / 'index.html'
     p.write_text(_doc(f'pexreduce {cfg["name"]}', '\n'.join(body)))
+    try:                                              # the same facts as data (read by the GUI)
+        import json
+        keep = ('stage', 'ids', 'net', 'driver', 'receivers', 'cell', 'R', 'Rt', 'Cg', 'Cc', 'n')
+        evs = [dict(name=ev['name'], trigger=ev.get('trigger', ''), outputs=ev.get('outputs', []), note=ev.get('note', ''),
+                    stages=[{k: s.get(k) for k in keep} for s in ev.get('stages') or []],
+                    schematic=str(ev.get('schematic') or ''),
+                    levels=[{k: lv.get(k) for k in ('level', 'R', 'Cg', 'Cc', 'MOSFET', 'worst', 'status', 'netlist')}
+                            for lv in ev.get('levels', [])]) for ev in events]
+        (d / 'run.json').write_text(json.dumps(dict(name=cfg['name'], time=time.strftime('%Y-%m-%d %H:%M:%S'),
+                                                    exit=code, events=evs), indent=1, default=str))
+    except Exception:
+        pass
     return p

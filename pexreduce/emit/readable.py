@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Readable netlist: looks like a pre-layout CDL along the trigger's critical path.
 
 * Devices are regrouped into their layout cell instances (device name prefix, e.g. MXWN42/MM3 -> XWN42).
@@ -13,6 +15,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from .._about import STAMP_ASCII as STAMP
 from ..ir import Circuit
 from ..adapters.cdl import CdlInfo
 
@@ -195,6 +198,7 @@ def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[C
     # ---------------------------------------------------------------- assemble
     st = red.stats()
     out = [f'* {red.name}: readable reduced netlist for event "{event.name}"',
+           f'*   written by {STAMP}',
            f'*   trigger {event.trigger_pin} {"rise" if event.rising else "fall"} at {event.t_trig:.3g}s; static: '
            + ' '.join(f'{k}={int(v)}' for k, v in sorted(event.static.items())),
            f'*   responding outputs: {" ".join(sel.outputs)}',

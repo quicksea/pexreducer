@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Exact structural transforms on the IR (used for ablations and as reduction building blocks).
 
 All transforms return a new Circuit; the input is not modified.

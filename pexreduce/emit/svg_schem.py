@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Schematic drawings as plain SVG + HTML (default; no Analog Canvas, no Node, no router).
 
 Every line is placed by this code, so a drawing can never be mis-wired or refused:

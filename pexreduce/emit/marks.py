@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Marks on the segment chain drawings (reduced and polygon level), placed by code:
 node names (for --insert / --insert-series), parallel-insert arcs between two nodes, series-insert split marks.
 

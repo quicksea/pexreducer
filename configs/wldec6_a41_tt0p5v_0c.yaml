@@ -53,7 +53,6 @@ reduce:
 discovery: {toggle: 0.5, settle: 0.1, settle_window: 200p, reuse: true}
 
 verify:
-  enable: true
   reference: full
   metrics:
     - {type: delay, from: trigger, to: output, at: [pin, far], th: 0.5}
@@ -62,6 +61,13 @@ verify:
   auto_tol: false
   fail_exit_code: 1
 
-emit: {readable: true, flat: false, polygon: true, schematic: {enable: true, level: transistor, prelayout: true}, canvas: {enable: false}}
+emit: {readable: true, flat: false, schematic: {enable: true, level: transistor, prelayout: true}, canvas: {enable: false}}
 
 output_dir: ../runs/{name}
+levels:                            # write the netlist / simulate it and compare with the full DSPF (GUI: level grid)
+  dspf:     {sim: true}
+  pathcut:  {netlist: true, sim: true}
+  polygon:  {netlist: true, sim: true}
+  reduced:  {sim: true}
+  pi:       {netlist: true, sim: true}
+  cdl:      {sim: true}

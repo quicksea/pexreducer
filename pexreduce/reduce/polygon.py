@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Polygon-level network: one R (and the C on its ends) per layer shape, with its position.
 
 From the path-cut DSPF (all original R/C of the kept nets):

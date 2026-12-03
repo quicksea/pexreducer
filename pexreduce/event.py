@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Event configuration: one trigger pin edge + early-settled static pins + supplies + user loads.
 
 YAML example (pin names match subckt ports, case-insensitive):
@@ -94,6 +96,8 @@ def load(path, base: Optional[Path] = None, **override) -> Event:
     lf = loads.get('file')
     th = d.get('thresholds') or {}
     outs = d.get('outputs', 'auto')
+    if tr.get('edge', 'rise') not in ('rise', 'fall'):
+        raise ValueError(f"trigger.edge must be rise or fall, got {tr.get('edge')!r}")
     return Event(
         subckt=d['subckt'], supplies={k: float(v) for k, v in d['supplies'].items()},
         trigger_pin=tr['pin'], rising=tr.get('edge', 'rise') == 'rise',

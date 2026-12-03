@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Calibre xACT DSPF reader -> IR.
 
 Handles: *LAYER_MAP, .subckt ports (with '+' continuations), *|NET / *|P / *|I / *|S,

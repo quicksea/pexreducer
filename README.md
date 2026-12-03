@@ -1,113 +1,130 @@
 # pexreduce
 
-Event-driven reduction of post-layout RC (DSPF) for a critical path. It comes with explain, what-if and HTML
-reports. Deterministic Python; no LLM in the flow.
+Event-driven reduction of post-layout RC (DSPF) for a critical path, with explain, what-if and HTML reports.
+Deterministic Python; no LLM in the flow. Author: Alex Liu. License: BSD 3-Clause.
 
-- **Input:** Calibre xACT DSPF + CDL + one YAML config.
+- **Input:** a DSPF file (Calibre xACT format) + CDL + one YAML config. The demo inputs are included.
 - **Simulator:** Cadence Spectre (BSIM-CMG).
-- **Output:** two verified netlist levels per event:
-  - **polygon**: one R per layer shape; ~0.4 % worst delay/slew error vs the full DSPF;
-  - **reduced**: a few R per net; ~0.5–1.1 % at tol 0.3;
-  - plus per-element provenance back to the original DSPF.
+- **Output:** netlist levels per event, each simulated and compared with the full DSPF:
+  - **path cut**: the path with its full RC, nothing reduced;
+  - **polygon**: one R per layer shape;
+  - **reduced**: a few R per net (tol 0.3);
+  - **pi**: the simplest, one C1-R-C2 per net (total C and Elmore delay kept; shown as info);
+  - **CDL**: the pre-layout netlist as it is, no parasitics (shown as info: how much the wiring adds).
+- Every element traces back to the original DSPF elements and layers.
 
-| example | R: path cut / polygon / reduced | worst error vs full DSPF |
-|---|---|---|
-| WLDEC6 CLK→WL41 | 2090 / 1221 / 31 | 0.385 / 0.387 / 0.441 % |
-| DFF ×4 CLK→Q | 1368 / 864 / 39 | 0.002 / 0.002 / 1.125 % |
-| latch ×4 CLK→Q | 1071 / 664 / 30 | 0.217 / 0.216 / 0.462 % |
-| 2-bit adder tree P0→Z | 1552 / 967 / 42 | 0.614 / 0.614 / 0.537 % |
+| example (0.5 V, 0 °C) | R: path cut / polygon / reduced / pi | worst error vs full DSPF | CDL (no RC) delay |
+|---|---|---|---|
+| WLDEC6 CLK→WL41 | 2090 / 1221 / 31 / 9 | 0.385 / 0.387 / 0.441 / 0.339 % | −58 % |
+| DFF ×4 CLK→Q | 1368 / 864 / 39 / 35 | 0.002 / 0.002 / 1.125 / 0.972 % | −51 % |
+| latch ×4 CLK→Q | 1071 / 664 / 30 / 27 | 0.217 / 0.216 / 0.462 / 0.589 % | −48 % |
+| 2-bit adder tree P0→Z | 1552 / 967 / 42 / 33 | 0.614 / 0.614 / 0.537 / 0.575 % | −52 % |
 
-## Documents
-- `docs/pexreduce_deck.html`: slides covering:
-  - architecture, files and outputs;
-  - the reduction algorithm with equations (what each level preserves: DC resistance, total C, Elmore delay);
-  - user guide, command / config / change-file reference;
-  - known issues and future plans.
+Configs: `configs/wldec6_a41_tt0p5v_0c.yaml`, `configs/dff4_clk2q_tt0p5v_0c.yaml`, `configs/latch4_clk2q_tt0p5v_0c.yaml`,
+`configs/addtree2_p0rise_tt0p5v_0c.yaml` (protected in the GUI: copy one to start your own).
 
-  Open it in a browser; arrow keys to page, `P` to print to PDF.
-- `docs/HANDOFF.md`: for the next developer or LLM session: rules, layout, regression numbers, gotchas, open work.
-- `docs/EVENT_AND_COUPLING.md`: how an event is treated: trigger, which outputs count (rise / fall / glitch), static
-  and preamble pins, path / load / removed stages, and what happens to each coupling cap.
-- `docs/OFFLINE_LLM_GUIDE.md`: using a local / offline LLM to write configs and what-if change files, or to port
-  the tool to HSPICE / NanoSpice and StarRC / Glory. The tool works best when the DSPF prints the layer
-  (name or number) and the coordinates of every R and C.
-
-## Requirements
-- Linux, Python ≥ 3.8, `pip install -r requirements.txt` (numpy, PyYAML).
-- `spectre` on PATH for simulation. Without it, `run --no-verify` writes the netlists only.
-- Optional: Node.js + Analog Canvas (`emit.canvas.enable`). Off by default; SVG/HTML schematics are always written.
-
-## Tutorial (start here)
-Open **`pexreduce_quickdemo_tutorial.html`** in a browser. It walks through the three demo studies:
-- what each step runs and what it means;
-- what to look at, and what gets changed;
-- whether the physics makes sense, checked by code from the measured change;
-- charts, tables and the tool's own drawings.
-
-Study 1 (the word-line decoder) goes step by step; the flip-flop and adder studies are compact. The page in this
-folder was built from a full demo run. `./quickdemo.sh` rebuilds it from your own run (its last step).
-
-## Quick demo
+## Start here: the GUI
 ```bash
-./quickdemo.sh            # 21 steps on three examples, ~3 min, then checks every result
-./quickdemo.sh --step     # same, but explains each step and waits for Enter before running it
+pip install -r requirements.txt
+python3 -m pexreduce gui          # opens http://127.0.0.1:8765/ (local only)
 ```
-Each step is one plain `python3 -m pexreduce ...` command, with a comment on what it does and what to look at.
-You can copy the commands from `quickdemo.sh` and type them yourself.
-The last step, `python3 quickdemo_check.py`, compares the results with the reference numbers in
-`quickdemo_expected.yaml` (±0.02 percentage points) and prints a PASS/FAIL table.
+- **Run:** pick a config, tick the levels to write and simulate, Run. The table shows every level against the full
+  DSPF, with the path waterfall (click a net or a stage for explain / what-if).
+- **Explain:** one stage at the polygon, reduced or pi level: what each R and C is made of (layers), with a drawing.
+- **What-if:** change files (scale by layer, set values, device changes, inserts such as a soft open); several cases
+  in one file for a sweep; results as a table with links to each page.
+- **LLM prompt:** builds a prompt (with the element names of the stages you picked) for your own LLM to write a config
+  or a change file; paste the answer back, Check, Save. The tool never calls an LLM.
+- Removed items go to `trash/`; the example configs are protected.
 
-## Quick start (from this folder)
+## Tutorial
+Open **`pexreduce_quickdemo_tutorial.html`** in a browser: the three demo studies step by step, what each step means,
+what to look at, and whether the physics makes sense (checked by code). `./quickdemo.sh` rebuilds it from your own run.
+
+## Quick demo (command line)
 ```bash
-python3 -m pexreduce run configs/dff4_clk2q_tt0p5v_0c.yaml             # ~20 s -> runs/dff4_clk2q_tt0p5v_0c/report/index.html
-python3 -m pexreduce explain configs/dff4_clk2q_tt0p5v_0c.yaml          # stage list
-python3 -m pexreduce explain configs/dff4_clk2q_tt0p5v_0c.yaml --stage 1 --mode polygon
-python3 -m pexreduce whatif configs/dff4_clk2q_tt0p5v_0c.yaml --stage 1 --dev NF=*2 --sim
-python3 -m pexreduce whatif configs/dff4_clk2q_tt0p5v_0c.yaml --changes configs/whatif/dff4_stage1/c3_vt30_polygon.yaml
+./quickdemo.sh            # self-test, then the steps on three examples (~3 min), then checks every result
+./quickdemo.sh --step     # same, explains each step and waits for Enter
+```
+The last step, `python3 quickdemo_check.py`, compares the results with `quickdemo_expected.yaml` (±0.02 percentage
+points) and prints a PASS/FAIL table.
+
+## Command line
+YAML describes the experiment; the command line only picks what to do in this call.
+```bash
+python3 -m pexreduce selftest                                            # imports + GUI checks, no simulator needed
+python3 -m pexreduce check configs/dff4_clk2q_tt0p5v_0c.yaml             # config + files, before a run
+python3 -m pexreduce run configs/dff4_clk2q_tt0p5v_0c.yaml               # -> runs/dff4_clk2q_tt0p5v_0c/report/index.html
+python3 -m pexreduce run configs/dff4_clk2q_tt0p5v_0c.yaml --sim dspf,polygon,cdl --netlists polygon
+python3 -m pexreduce explain configs/dff4_clk2q_tt0p5v_0c.yaml           # stage list
+python3 -m pexreduce explain configs/dff4_clk2q_tt0p5v_0c.yaml --stage 1 --mode pi       # polygon | reduced | pi
+python3 -m pexreduce whatif configs/dff4_clk2q_tt0p5v_0c.yaml --changes configs/whatif/dff4_stage1/c2_2xfinger_reduced.yaml --check
+python3 -m pexreduce whatif configs/dff4_clk2q_tt0p5v_0c.yaml --changes configs/whatif/dff4_stage1/c2_2xfinger_reduced.yaml
+```
+Levels in the config (the GUI grid writes the same section):
+```yaml
+levels:
+  dspf:     {sim: true}
+  pathcut:  {netlist: true, sim: true}
+  polygon:  {netlist: true, sim: true}
+  reduced:  {sim: true}            # optional tol: [0.3]
+  pi:       {netlist: true, sim: true}
+  cdl:      {sim: true}
 ```
 Each explain / what-if call also writes an HTML page; the list is in `runs/<name>/report/explain/index.html`.
 
 ## Example what-ifs (`configs/whatif/`)
 
-**WLDEC6, `wldec6_stage3/`** (results are WL41 delay):
-
-| change file | level | change | WL41 delay |
+| folder / change file | level | change | delay |
 |---|---|---|---|
-| `c2_vt30_polygon` | polygon | Vt −30 mV | −5.00 % |
-| `c3_nmos_vt30_reduced` | reduced | NMOS Vt −30 mV | +0.22 % |
-| `c4_2xfinger_reduced` | reduced | 2× fingers | −4.33 % |
-| `c5_m4_AB_0p7_polygon` | polygon | M4 A–B R ×0.7 | −0.36 % |
-| `c6_pi_AB_polygon` | polygon | parallel pi insert | +7.69 % |
+| `wldec6_stage3/c2_vt30_polygon` | polygon | Vt −30 mV | WL41 −5.00 % |
+| `wldec6_stage3/c4_2xfinger_reduced` | reduced | 2× fingers | WL41 −4.33 % |
+| `wldec6_stage3/c6_pi_AB_polygon` | polygon | parallel pi insert | WL41 +7.69 % |
+| `wldec6_stage3/soft_open_sweep_pi` | pi | soft open 1k / 3k / 10k (one file, 3 cases) | +1.5 / +4.7 / +16.9 % |
+| `dff4_stage1/c2_2xfinger_reduced` | reduced | NF ×2 | OUT1 −6.27 % |
+| `dff4_stage1/c3_vt30_polygon` | polygon | Vt −30 mV | OUT1 −2.45 % |
+| `addtree2_z1/c3_xumj0_2xfinger_reduced` | reduced | XUMJ0 NF ×2 | Z1 −5.85 % |
+| `addtree2_z1/c4_ws1_bad_via_polygon` | polygon | 500 Ω bad via | Z1 +0.17 % |
 
-**DFF ×4, `dff4_stage1/`** (clock buffer):
+The sweep: `configs/whatif/wldec6_stage3/soft_open_sweep_pi.yaml`. The rest of each folder, `dff_*.yaml` and the insert
+subckts in `inserts/` are further examples.
 
-| change file | change | OUT0–OUT3 delay |
-|---|---|---|
-| `c2_2xfinger_reduced` | NF ×2 | −6.3 to −6.7 % |
-| `c3_vt30_polygon` | Vt −30 mV | −2.5 % |
-| `c4_v1_r_x2_path_polygon` | V1 R ×2 on the whole path | +0.04 % |
+## Known limits
+- The reduced and pi netlists keep the path and its loads; transistors on quiet nets off the path are left out.
+  With all R and C removed this is worth up to 0.8 % (adder tree, 88 of 264 transistors); with the wiring it is
+  inside the level's error above.
+- One moving input per event; other inputs must settle before the trigger (see `docs/EVENT_AND_COUPLING.md`).
+- Init nets mapped to CDL names (CDL simulation) are not covered by the demo.
 
-**Adder tree, `addtree2_z1/`** (Z1 critical path):
+## Documents
+- `docs/pexreduce_deck.html`: architecture, the reduction algorithm with equations, user guide, reference, known
+  issues. Open it in a browser; arrow keys to page, `P` to print to PDF.
+- `docs/HANDOFF.md`: for the next developer or LLM session: rules, layout, regression numbers, open work.
+- `docs/EVENT_AND_COUPLING.md`: how an event is treated (trigger, outputs, static and preamble pins, couplings).
+- `docs/pexreduce_gui_deck.html`: the GUI walkthrough with screenshots.
+- `docs/CLI_GUIDE.md`: every command, config key and change-file key; what a run writes.
+- `docs/OFFLINE_LLM_GUIDE.md`: using a local / offline LLM to write configs and change files.
+- `docs/PORT_HANDOFF.md`: porting to NanoSpice / Glory (contract, sample files, the self-test ladder).
+- `demo_new_case.sh`: creates a new case from zero and runs it (a worked example for people and LLMs).
 
-| change file | change | delay |
-|---|---|---|
-| `c1_drive_split_z1path_reduced` | weaker drive, per stage | Z1 ~+2 % per stage |
-| `c2_ws1_m3_r_0p7_polygon` | WS1 M3 R ×0.7 | Z1 −0.01 % |
-| `c3_xumj0_2xfinger_reduced` | XUMJ0 NF ×2 | Z1 −5.9 % |
-| `c4_ws1_bad_via_polygon` | 500 Ω bad via | Z1 +0.17 % |
-
-**Other examples:** `dff_multistage.yaml`, `dff_insert_polygon.yaml`, `dff_qn1_*.yaml`; insert subckts are in
-`inserts/`.
+## Requirements
+- Linux, Python ≥ 3.8, `pip install -r requirements.txt` (numpy, PyYAML). A browser for the GUI and the pages.
+- `spectre` for simulation: `simulator.path` in the run config, or `PEXREDUCE_SPECTRE=/path/to/spectre`, or on
+  PATH (in that order). Check it with
+  `python3 -m pexreduce selftest --sim spectre`. Without it, `run --sim none` writes the netlists only.
+- No extraction tool is needed: the demo DSPF files are included (written by Calibre xACT). Your own designs need
+  a DSPF in a format the tool reads (xACT today; other extractors: `docs/PORT_HANDOFF.md`).
+- Optional: Node.js (`node --check` in the self-test; Analog Canvas drawings, off by default).
 
 ## Contents
 ```
-pexreduce/      the package           configs/    run configs, profiles/, whatif/
+pexreduce/      the package (gui/ = the local web app)      configs/    run configs, profiles/, whatif/
 quickdemo.sh    step-by-step demo; quickdemo_check.py + quickdemo_expected.yaml check its results;
                 quickdemo_tutorial.py -> pexreduce_quickdemo_tutorial.html (the tutorial page)
 inputs/         DSPF + CDL examples   models/     ASAP7 7nm_TT.pm (BSD 3-Clause, ASAP7 PDK)
-docs/           deck + handoff        runs/       created by the tool (git-ignored)
+docs/           deck + guides         runs/, trash/, cmd.log   created by the tool (git-ignored)
 ```
 
-## License
-BSD 3-Clause, see `LICENSE`. Exception: `models/7nm_TT.pm` is the ASAP7 PDK model and keeps its own BSD 3-Clause
-notice (in the file header).
+## License and citation
+BSD 3-Clause, Copyright (c) 2026 Alex Liu, see `LICENSE`. `models/7nm_TT.pm` is the ASAP7 PDK model and keeps its
+own BSD 3-Clause notice (in the file header). To cite: `CITATION.cff`.

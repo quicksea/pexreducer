@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """M2: per-net compact RC blocks (transistors untouched).
 
 For every net of the cut circuit:

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Lossless (exact) cleanup: no change to the circuit's electrical behaviour.
 
 1. dangling R: a non-anchor node with one R and no C carries no current -> remove the R.

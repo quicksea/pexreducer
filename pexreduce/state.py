@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Saved run state for explain / whatif: the parsed DSPF, path selection, reduced and polygon circuits with their
 provenance, so a call loads it (~1 s) instead of re-running discovery + reduction (~20 s on WLDEC6).
 

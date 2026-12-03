@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Alex Liu
 """Gate-level Analog Canvas drawing of a reduced event path, from the CDL + the reduced circuit.
 
 No DSPF RC network is drawn: each kept logical net gets a small RC *block* summarising its reduced elements
