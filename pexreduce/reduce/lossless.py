@@ -45,7 +45,8 @@ def composition_note(comp: Dict[str, float]) -> str:
 
 
 def cleanup(ckt: Circuit) -> Circuit:
-    out = copy.deepcopy(ckt)
+    out = ckt.shell()
+    out.res = [Res(r.name, r.n1, r.n2, r.value, r.layer, dict(r.meta)) for r in ckt.res]   # meta is edited below
     anchors = _anchors(out)
     capnodes = set()
     for c in out.caps:

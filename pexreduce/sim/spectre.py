@@ -37,9 +37,14 @@ SPECTRE = _find_spectre()
 
 def configure(sim_cfg: dict) -> None:
     """simulator.path in the run config (optional) wins over PEXREDUCE_SPECTRE and PATH"""
-    global SPECTRE
+    global SPECTRE, ARGS
     if sim_cfg.get('path'):
         SPECTRE = str(sim_cfg['path'])
+    a = sim_cfg.get('args') or []
+    ARGS = [str(x) for x in (a if isinstance(a, list) else str(a).split())]
+
+
+ARGS: List[str] = []         # simulator.args, e.g. [+aps] (added to every Spectre command line)
 _ENV = os.environ.copy()
 _ENV.pop('LD_PRELOAD', None)
 _LIBS = os.environ.get('PEXREDUCE_SPECTRE_LIBS', '/opt/cadence/SPECTRE201/tools.lnx86/lib/64bit/Ubuntu')
@@ -146,15 +151,33 @@ def deck(netlist, event: Event, workdir, saves: Iterable[str] = (), save_all: bo
 REUSE = False     # set by the runner: skip a simulation whose deck and inputs are unchanged
 
 
-def _key(workdir: Path) -> str:
+INCLUDE = re.compile(r'(?im)^(\s*\.?(?:include|inc|lib))(\s+)(["\']?)([^"\'\s]+)(["\']?)')
+
+
+def includes(text: str) -> List[str]:
+    """file names of .include / .inc / .lib (SPICE) and include (Spectre) lines, quoted or not"""
+    return [m.group(4) for m in INCLUDE.finditer(text)]
+
+
+def _key(workdir: Path, name: str = 'tb.scs', extra=()) -> str:
+    """the deck text, the simulator args, size + time of every file it includes, and the CONTENT of the extra files
+    (netlists the tool rewrites on every run: same content, same key)"""
     import hashlib
-    tb = (workdir / 'tb.scs').read_text()
+    tb = (workdir / name).read_text() + ' '.join(ARGS)
     h = hashlib.sha256(tb.encode())
-    for inc in re.findall(r'\.include\s+"([^"]+)"', tb):
-        p = Path(inc)
-        if p.exists():
+    extra = [str(Path(x).resolve()) for x in extra]
+    for inc in includes(tb):
+        p = Path(inc) if Path(inc).is_absolute() else workdir / inc
+        if p.exists() and str(p.resolve()) not in extra:
             st = p.stat()
             h.update(f'{inc}:{st.st_size}:{st.st_mtime_ns}'.encode())
+    for inc in extra:
+        p = Path(inc)
+        if p.exists():
+            h.update(inc.encode())
+            with open(p, 'rb') as f:
+                for chunk in iter(lambda: f.read(1 << 20), b''):
+                    h.update(chunk)
     return h.hexdigest()
 
 
@@ -165,7 +188,7 @@ def run(workdir) -> None:
     if REUSE and kf.exists() and raw.exists() and kf.read_text() == key:
         return
     try:
-        r = subprocess.run([SPECTRE, 'tb.scs', '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
+        r = subprocess.run([SPECTRE, 'tb.scs', *ARGS, '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
                            cwd=workdir, env=_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     except FileNotFoundError:
         raise RuntimeError(f'spectre not found ({SPECTRE}): put it on PATH or set PEXREDUCE_SPECTRE=/path/to/spectre')
@@ -176,3 +199,76 @@ def run(workdir) -> None:
 
 def waveforms(workdir) -> Dict[str, List[float]]:
     return psf.read_tran(Path(workdir) / 'raw/tran.tran.tran')
+
+
+# ------------------------------------------------------------------ block mode: the user's own testbench
+SPICE_EXT = ('.sp', '.spi', '.cir', '.spice', '.net', '.ckt')
+
+
+def run_testbench(workdir, name: str, depends=()) -> None:
+    """run workdir/name as it is (SPICE or Spectre syntax by extension); .measure results land in <stem>.mt0.
+    depends: more files whose change must rerun it (the level's netlist and what that includes)"""
+    workdir = Path(workdir)
+    key = _key(workdir, name, depends)
+    kf = workdir / '.cache_key'
+    if REUSE and kf.exists() and kf.read_text() == key and list(workdir.glob(Path(name).stem + '.mt*')):
+        return
+    try:
+        r = subprocess.run([SPECTRE, name, *ARGS, '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
+                           cwd=workdir, env=_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    except FileNotFoundError:
+        raise RuntimeError(f'spectre not found ({SPECTRE}): put it on PATH or set PEXREDUCE_SPECTRE=/path/to/spectre')
+    if r.returncode != 0:
+        raise RuntimeError(f'spectre failed in {workdir}, see spectre.log')
+    kf.write_text(key)
+
+
+def measures(workdir, name: str) -> Dict[str, Optional[float]]:
+    """the .measure results of the testbench run (HSPICE-style <stem>.mt0: names, then values; 'failed' -> None)"""
+    workdir = Path(workdir)
+    files = sorted(f for f in workdir.glob(Path(name).stem + '.mt*') if re.fullmatch(r'\.mt\d+', f.suffix))
+    if not files:
+        return {}
+    if len(files) > 1:
+        raise RuntimeError(f'{workdir}: {len(files)} measure files ({", ".join(f.name for f in files)}): the testbench '
+                           'has .alter runs; block mode compares one run per testbench (one config per corner)')
+    return parse_mt(files[0].read_text(errors='replace'), str(files[0]))
+
+
+def parse_mt(text: str, where: str = '.mt0') -> Dict[str, Optional[float]]:
+    """names (until the first number / 'failed'), then ONE row of values; more rows (a sweep) are refused"""
+    toks = []
+    for line in text.splitlines():
+        t = line.strip()
+        if not t or t.startswith('$') or t.lower().startswith('.title'):
+            continue
+        toks += t.split()
+
+    def num(x):
+        try:
+            return float(x)
+        except ValueError:
+            return None
+    names = []
+    for t in toks:
+        if num(t) is not None or t.lower() == 'failed':
+            break
+        names.append(t.lower())
+    vals = toks[len(names):]
+    if names and len(vals) > len(names):
+        raise RuntimeError(f'{where}: {len(vals) // len(names)} result rows (a sweep / .data / Monte Carlo): block mode '
+                           'compares one run per testbench')
+    out = {}
+    for n, v in zip(names, vals):
+        if n in ('temper', 'alter#'):
+            continue
+        out[n] = num(v)
+    return out
+
+
+def init_lines(instance: str, items, mode: str, spice: bool) -> List[str]:
+    """nodeset / ic lines for nodes inside the block instance (Spectre syntax, switched in from a SPICE deck)"""
+    stmt = 'ic' if mode == 'ic' else 'nodeset'
+    body = [f'{stmt} ' + ' '.join(f'{instance}.{_esc(n)}={v:.6g}' for n, v in items[i:i + 50])
+            for i in range(0, len(items), 50)]
+    return (['simulator lang=spectre'] + body + ['simulator lang=spice']) if spice else body

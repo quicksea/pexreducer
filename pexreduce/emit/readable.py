@@ -26,8 +26,10 @@ def _inst(dev: str) -> str:
 
 
 def _owner(node: str) -> Optional[str]:
+    """the cell instance a node belongs to: everything before the last '/' (XPE0_0/XFA0/PD1 -> XPE0_0/XFA0; flat:
+    XFA0/PD1 -> XFA0), None for a node of a top-level net"""
     head = node.split(':')[0]
-    return head.split('/')[0] if '/' in head else None
+    return head.rsplit('/', 1)[0] if '/' in head else None
 
 
 def _san(s: str) -> str:

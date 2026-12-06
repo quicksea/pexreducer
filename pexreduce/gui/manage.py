@@ -34,6 +34,19 @@ def protected(root: Path) -> set:
         if q.suffix in ('.yaml', '.yml') and q.exists() and 'whatif' in q.parts:
             for m in re.findall(r'file:\s*["\']?([A-Za-z0-9_./-]+\.(?:sp|cdl))', q.read_text(errors='replace')):
                 out.add(str((q.parent / m).resolve().relative_to(root.resolve())))
+    for p in list(out):                                  # a protected block config: its testbench too
+        q = root / p
+        if q.suffix in ('.yaml', '.yml') and q.exists():
+            try:
+                import yaml
+                d = yaml.safe_load(q.read_text()) or {}
+            except Exception:
+                continue
+            if isinstance(d, dict) and d.get('mode') == 'block' and d.get('testbench'):
+                try:
+                    out.add(str((q.parent / str(d['testbench'])).resolve().relative_to(root.resolve())))
+                except ValueError:
+                    pass
     whatif_names = set()
     for name in DEMO_FILES:
         f = root / name

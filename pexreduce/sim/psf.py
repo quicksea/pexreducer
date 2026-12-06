@@ -9,16 +9,42 @@ from typing import Dict, List, Optional
 _ROW = re.compile(r'^"([^"]+)"\s+(\S+)', re.M)
 
 
-def read_tran(path) -> Dict[str, List[float]]:
-    text = Path(path).read_text()
-    body = text.split('\nVALUE\n', 1)[1]
+def read_tran(path, keep=None) -> Dict[str, List[float]]:
+    """keep: only these signal names (and 'time'); None = all"""
     cols: Dict[str, List[float]] = {}
-    for key, val in _ROW.findall(body):
-        try:
-            cols.setdefault(key, []).append(float(val))
-        except ValueError:
-            pass
+    on = False
+    with open(path, errors='replace') as f:             # streamed: a full-node file can be GBs
+        for ln in f:
+            if not on:
+                on = ln.startswith('VALUE')
+                continue
+            m = _ROW.match(ln)
+            if not m:
+                continue
+            key = m.group(1)
+            if keep is not None and key != 'time' and key not in keep:
+                continue
+            try:
+                cols.setdefault(key, []).append(float(m.group(2)))
+            except ValueError:
+                pass
     return cols
+
+
+def signal_names(path) -> List[str]:
+    """the TRACE names of a psfascii file (header only, the values are not read)"""
+    names, on = [], False
+    with open(path, errors='replace') as f:
+        for ln in f:
+            if ln.startswith('VALUE'):
+                break
+            if ln.startswith('TRACE'):
+                on = True
+                continue
+            m = _ROW.match(ln) if on else None
+            if m:
+                names.append(m.group(1))
+    return names
 
 
 def cross(t: List[float], v: List[float], th: float, t0: float = 0.0, rising: Optional[bool] = None) -> Optional[float]:

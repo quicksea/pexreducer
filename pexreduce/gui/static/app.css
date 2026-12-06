@@ -128,3 +128,5 @@ button.mini.danger { color:var(--red); border-color:#e7b4b4; }
 .lvgrid td.c { text-align:center; white-space:nowrap; }
 .lvside { max-width:340px; display:flex; flex-direction:column; gap:6px; }
 .pathrow code.sel { user-select:all; font-size:12px; word-break:break-all; }
+.pill.mode { background:#ece6f8; color:#6a46b8; font-weight:600; }   /* block-mode config */
+td.fail { color:var(--red); font-weight:600; }

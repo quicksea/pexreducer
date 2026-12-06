@@ -22,14 +22,80 @@ from . import backends as B
 
 
 class Context:
+    # reduce.engine stream: the DSPF is not in memory; self.ckt (stream.StreamCircuit) loads the nets asked for
+    # (focus), the polygon level is built for those nets on demand, orig_r / orig_c cover the loaded nets
+    @property
+    def stream(self) -> bool:
+        return hasattr(getattr(self, 'ckt', None), 'focus')
+
+    def focus(self, nets) -> None:
+        """stream: load these nets (DSPF elements, polygon level) before they are explained; else nothing"""
+        if self.stream and self.ckt.focus([n for n in nets if n]):
+            self._orig = None
+
+    def focus_element(self, name: str) -> None:
+        """stream: load the net(s) of a reduced element"""
+        if not self.stream:
+            return
+        kind, e = self.element(name)
+        if e is not None:
+            self.focus([self.red.net_of(e.n1)] + ([self.red.net_of(e.n2)] if kind == 'Cc' else []))
+
+    @property
+    def pg(self):
+        if self.stream:
+            return self.ckt.polygon()
+        return self.__dict__.get('_pg_mem')
+
+    @pg.setter
+    def pg(self, v):
+        self.__dict__['_pg_mem'] = v
+
+    def _origs(self):
+        if getattr(self, '_orig', None) is None:
+            self._orig = ({r.name: r for r in self.ckt.res}, {c.name: c for c in self.ckt.caps})
+        return self._orig
+
+    @property
+    def orig_r(self):
+        return self._origs()[0] if self.stream else self.__dict__['_orig_r']
+
+    @orig_r.setter
+    def orig_r(self, v):
+        self.__dict__['_orig_r'] = v
+
+    @property
+    def orig_c(self):
+        return self._origs()[1] if self.stream else self.__dict__['_orig_c']
+
+    @orig_c.setter
+    def orig_c(self, v):
+        self.__dict__['_orig_c'] = v
+
     def __init__(self, cfg_path, event: Optional[str] = None, tol: Optional[float] = None):
         self.cfg, evs = C.load(cfg_path)
+        self.block = self.cfg.get('mode') == 'block'
         B.use(self.cfg).REUSE = True
-        self.ev = next((e for e in evs if e.name == event), evs[0]) if event else evs[0]
         self.tol = tol if tol is not None else float(self.cfg['reduce']['tol'][0])
         inp = self.cfg['input']
         self.dspf_path = inp['netlist']
         from . import state as ST
+        if self.block:                                       # whole netlist; stages = cells in logic-depth order
+            st = ST.load(self.cfg, 'block', self.tol)
+            if st is None:
+                st = self._build_block(ST)
+            self.ckt, self.cinfo, self.sel, self.tog = st['ckt'], st['cinfo'], st['sel'], st['tog']
+            self.red, rep, self.pg = st['red'], st['rep'], st['pg']
+            from .block import stand_ins
+            from .reduce import netblock as NB
+            self.ev, _ = stand_ins(self.ckt, NB.supply_nets(self.ckt, self.cfg['supplies'] or None))
+            if self.pg is None and not self.stream:
+                from .reduce import polygon
+                self.pg = polygon.build(self.ckt)
+            self.state_source = 'loaded' if st.get('_loaded', True) else 'rebuilt'
+            self._finish(rep)
+            return
+        self.ev = next((e for e in evs if e.name == event), evs[0]) if event else evs[0]
         st = ST.load(self.cfg, self.ev.name, self.tol)
         if st is not None:                                   # saved by run / an earlier call: ~1 s
             self.ckt, self.cinfo, self.sel, self.tog = st['ckt'], st['cinfo'], st['sel'], st['tog']
@@ -47,16 +113,54 @@ class Context:
             rep: list = []
             self.red = netblock.compact(P.cut(clean, self.sel, self.ev), self.sel.path_devices, self.tog, tol=self.tol,
                                         report=rep, r_floor=float(self.cfg['reduce']['r_floor']),
-                                        keep_cc=bool(self.cfg['reduce']['coupling']['explicit_between_toggling']))
+                                        keep_cc=bool(self.cfg['reduce']['coupling']['explicit_between_toggling']),
+                                   **netblock.limits(self.cfg, self.ev.supplies))
             from .reduce import polygon
             self.pg = polygon.build(P.cut(self.ckt, self.sel, self.ev))
             ST.save(self.cfg, self.ev.name, self.tol, ckt=self.ckt, cinfo=self.cinfo, sel=self.sel, tog=self.tog,
                     red=self.red, rep=rep, pg=self.pg)
             self.state_source = 'rebuilt'
+        self._finish(rep)
+
+    def _build_block(self, ST) -> dict:
+        """block mode, no saved state: read, reduce the whole netlist (as `run` does) and save it"""
+        from .block import stand_ins, reduce_level
+        inp = self.cfg['input']
+        if self.cfg['reduce'].get('engine') == 'stream':        # the streaming build, netlists to a scratch folder
+            import copy as _c
+            import tempfile
+            from . import stream as STM
+            cfg = _c.deepcopy(self.cfg)
+            cfg['reduce']['tol'] = [self.tol]
+            cfg['levels']['polygon'] = {'netlist': False, 'sim': False}
+            with tempfile.TemporaryDirectory(prefix='pexreduce_state_') as td:
+                ckt, levels, _, sup = STM.block_netlists(cfg, Path(td), log=lambda *a: None)
+            L = levels[-1]
+            cinfo = CDL.read(inp['cdl'], inp.get('top') or ckt.name) if inp.get('cdl') else None
+            _, sel = stand_ins(ckt, sup)
+            st = dict(ckt=ckt, cinfo=cinfo, sel=sel, tog=set(ckt.nets), red=L['ckt'], rep=L['rep'], pg=None)
+            ST.save(self.cfg, 'block', self.tol, **st)
+            st['_loaded'] = False
+            return st
+        ckt = B.read_netlist(self.cfg)
+        clean = lossless.cleanup(ckt) if self.cfg['reduce']['lossless'] else ckt
+        sup = netblock.supply_nets(ckt, self.cfg['supplies'] or None)
+        cinfo = CDL.read(inp['cdl'], inp.get('top') or ckt.name) if inp.get('cdl') else None
+        rep: list = []
+        red = reduce_level(self.cfg, clean, self.tol, sup, report=rep)
+        _, sel = stand_ins(ckt, sup)
+        from .reduce import polygon
+        st = dict(ckt=ckt, cinfo=cinfo, sel=sel, tog=set(ckt.nets), red=red, rep=rep, pg=polygon.build(ckt))
+        ST.save(self.cfg, 'block', self.tol, **st)
+        st['_loaded'] = False
+        return st
+
+    def _finish(self, rep):
         self.blocks = {b['net']: b for b in rep if b.get('kind') in ('block', 'lumped')}
         self.prov = next(b for b in rep if b.get('kind') == 'provenance')
-        self.orig_r = {r.name: r for r in self.ckt.res}
-        self.orig_c = {c.name: c for c in self.ckt.caps}
+        if not self.stream:
+            self.orig_r = {r.name: r for r in self.ckt.res}
+            self.orig_c = {c.name: c for c in self.ckt.caps}
         self._src_lines = None
         from . import report
         report.set_run(self.cfg['output_dir'], self.ev.name)
@@ -101,6 +205,7 @@ class Context:
         kind, e = self.element(name)
         if kind is None:
             raise KeyError(f'no reduced element {name!r}')
+        self.focus_element(name)
         out: List[Tuple[str, float, str]] = []
         if kind == 'R':
             for clean_name, drop, origs in self.prov['R'].get(name, []):
@@ -147,6 +252,22 @@ class Context:
 
     def net_elements(self, net: str) -> List[str]:
         return net_elements(self.red, net)
+
+
+def net_element_index(red) -> Dict[str, List[str]]:
+    """net (upper) -> its element names, as net_elements() for every net at once (one pass over the elements;
+    per net it would scan the whole netlist once per net: quadratic on a block with thousands of stages)"""
+    rs, cg, cc = defaultdict(list), defaultdict(list), defaultdict(list)
+    key = lambda n: (red.net_of(n) or n).upper()
+    for r in red.res:
+        rs[key(r.n1)].append(r.name)
+    for c in red.caps:
+        if not c.coupling:
+            cg[key(c.n1)].append(c.name)
+        else:
+            for k in {key(c.n1), key(c.n2)}:
+                cc[k].append(c.name)
+    return {k: rs.get(k, []) + cg.get(k, []) + cc.get(k, []) for k in set(rs) | set(cg) | set(cc)}
 
 
 def net_elements(red, net: str) -> List[str]:
@@ -221,7 +342,11 @@ def segment_list(red, sel, ev, cinfo, tog) -> List[dict]:
     """Event-path segments in stage order (stage 0 = trigger net, then path cells by (level, name))."""
     from .emit import canvas_gate
     cells, _, _ = canvas_gate.collect(red, sel, ev, cinfo, tog)
-    canvas_gate.levels(cells, ev.trigger_pin)
+    src = getattr(ev, 'sources', None)                  # block mode: every input port is a source, no trigger stage
+    if src:
+        canvas_gate.levels_bfs(cells, list(src))
+    else:
+        canvas_gate.levels(cells, ev.trigger_pin)
     path = sorted([c for c in cells.values() if c.role == 'path'], key=lambda c: (c.level, c.name))
     recv = defaultdict(list)
     for c in path:
@@ -229,15 +354,16 @@ def segment_list(red, sel, ev, cinfo, tog) -> List[dict]:
             recv[n].append(f'{c.name}.{p}')
     segs = []
     trig = ev.trigger_pin.upper()
-    if trig in recv or trig in red.nets:
+    if not src and (trig in recv or trig in red.nets):
         segs.append(dict(stage=0, net=trig, driver=f'port {ev.trigger_pin}', receivers=recv.get(trig, [])))
     for k, c in enumerate(path, 1):
         for p, n in c.outs.items():
             rx = recv.get(n, []) or ([f'port {n}'] if n in {o.upper() for o in sel.outputs} else [])
             segs.append(dict(stage=k, net=n, driver=f'{c.name}.{p}', receivers=rx))
+    idx = net_element_index(red) if len(segs) > 8 else None
     for s in segs:
         s['ids'] = [f"{s['net']}:{s['driver'].replace('port ', '')}->{r.replace('port ', '')}" for r in s['receivers']]
-        s['elements'] = net_elements(red, s['net'])
+        s['elements'] = list(idx.get(s['net'].upper(), [])) if idx is not None else net_elements(red, s['net'])
         s['cell'] = '' if s['driver'].startswith('port') else s['driver'].split('.')[0]
     return segs
 
@@ -360,6 +486,7 @@ def main(args) -> int:
         return 0
     sel_segs = select_segments(segs, stages, insts, [n for n in nets if n.upper() in {s['net'] for s in segs}])
     off_path = [n for n in nets if n.upper() not in {s['net'] for s in segs}]
+    ctx.focus([s['net'] for s in sel_segs] + off_path)            # stream: load these nets from the DSPF
     what = ' '.join([f'stage {s["stage"]}' for s in sel_segs] + [f'net {n}' for n in off_path]
                     + (['elements'] if args.element else []))
     if report.REC is not None:
@@ -652,6 +779,9 @@ def whatif(args) -> int:
             e.value = new.get(e.name, e.value)
         mode = 'frozen topology, provenance-weighted (exact for C, first order for R); nothing outside the net changes'
     else:
+        if ctx.stream:
+            raise SystemExit('--exact: not available with reduce.engine: stream (it re-reduces the whole DSPF in '
+                             'memory); without --exact the change is applied to the reduced elements')
         in_net = lambda n: (ctx.ckt.net_of(n) or n).upper() == net
         mod = copy.deepcopy(ctx.ckt)
         for r in mod.res:
@@ -666,7 +796,8 @@ def whatif(args) -> int:
         clean = lossless.cleanup(mod) if ctx.cfg['reduce']['lossless'] else mod
         red2 = netblock.compact(P.cut(clean, ctx.sel, ctx.ev), ctx.sel.path_devices, ctx.tog, tol=ctx.tol,
                                 r_floor=float(ctx.cfg['reduce']['r_floor']),
-                                keep_cc=bool(ctx.cfg['reduce']['coupling']['explicit_between_toggling']))
+                                keep_cc=bool(ctx.cfg['reduce']['coupling']['explicit_between_toggling']),
+                                   **netblock.limits(ctx.cfg, ctx.ev.supplies))
         new = {e.name: e.value for e in list(red2.res) + list(red2.caps)}
         mode = 're-reduced (exact; the tree may re-merge at tol boundaries, and grounded couplings reach neighbours)'
     print(f"what-if on {seg['ids'][0] if seg['ids'] else net} (stage {seg['stage']}), "

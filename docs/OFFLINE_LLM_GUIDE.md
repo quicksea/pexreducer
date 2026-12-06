@@ -36,13 +36,22 @@ runs as is: `python3 -m pexreduce selftest --sim spectre`, then `./demo_new_case
    comments: `# file: c5_m4_AB_0p7_polygon` (the GUI fills its name box from it), `# question:` what it asks, and
    `# names:` how the names were found.
 6. **Code changes only for a port (`docs/PORT_HANDOFF.md`), and only in the files it names.** After any code change
-   run its self-test ladder; `./quickdemo.sh` must still end with "27 of 27 checks passed".
+   run its self-test ladder; `./quickdemo.sh` must still end with "32 of 32 checks passed".
 
 ---
 
 ## Part A: writing configs and change files
 
 ### A1. A run config for a new design
+
+**Ask the user first.** Before writing anything, check that the request and the example config give you each of
+these. For every one that is missing, ask; do not assume:
+- the DSPF, the CDL and the top subckt name;
+- the supply rail names and their voltages, and the corner (model file, temperature);
+- the trigger: pin, rise or fall, time, edge time;
+- the value (0 or 1) of every other input pin, or the bus value (`"A[5:0]": "101001"`);
+- whether a stored state is needed (flops, latches): which state, set how (`preamble` or `init`);
+- the output loads (subckt and which pins), and how long to observe after the trigger.
 
 Start from the closest file in `configs/` and change only these keys:
 
@@ -146,6 +155,58 @@ Example change file to copy the style from: <one file from configs/whatif/>
 Write: the YAML file with header comments (# file: short_name, # question:, # names: where each came from),
 and the command to run it.
 ```
+
+
+### A5. A block-mode run config (`mode: block`)
+
+Block mode reduces the whole netlist and runs **the user's own testbench** on every level (`docs/BLOCK_MODE.md`).
+There is no trigger and no event: do not write `trigger`, `events`, `static`, `preamble`, `loads`, `window` or
+`outputs`.
+
+**Ask the user first.** The testbench is the user's: the tool cannot know its stimulus or what it measures. Before
+writing anything, check that the request and the example config give you each of these. For every one that is
+missing, ask; do not assume:
+- the DSPF, the CDL (optional) and the top subckt name;
+- the testbench file (path), and that it is ready:
+  - it includes the netlist with `.include "{NETLIST}"`;
+  - it instantiates the block by the top subckt name, with the ports in the DSPF order;
+  - it has the `.measure` lines that should be compared;
+- the instance name of the block in the testbench (e.g. `XDUT`);
+- the supply rail NAMES, including every extra rail (e.g. `VDDL`, `VDDH`; the testbench drives their voltages);
+- whether a start state is needed (flops, latches, state machines): which nets inside the block, at what voltage, and
+  `nodeset` or `ic`;
+- which measures are logic levels or glitches (judged on the difference, `verify.abs`, with a value in volts or
+  seconds), and the relative target for the others (default 5 %);
+- the reduction tolerance or tolerances (default 0.3).
+
+Then start from the user's block config and change only these keys:
+
+| key | what to fill in | where it comes from |
+|---|---|---|
+| `name` | short run name | your choice |
+| `mode` | `block` (always) | |
+| `input.netlist`, `input.cdl`, `input.top` | DSPF, CDL (optional), top subckt | the user's files (paths relative to the config) |
+| `testbench` | the user's testbench file, as given | the user. **Never write or change a testbench**: its stimulus, moving pins and `.measure` lines are the user's choice. If the request needs a different testbench, say so and stop |
+| `supplies` | rail NAMES only, e.g. `[VDD, VSS]` (the testbench drives the voltages) | the testbench |
+| `reduce.tol` | e.g. `0.3`, or a list | |
+| `levels` | only `polygon`, `reduced`, `cdl` (block mode has no `pathcut`, no `pi`) | |
+| `init` | `instance` (the block's instance name in the testbench), `mode: nodeset` or `ic`, `nets: {NET: volts}` | stored state of flops / latches; net names from the DSPF, values in VOLTS (not 0 / 1 logic) |
+| `verify.target`, `verify.abs` | relative tolerance; `abs: {measure: value}` for measures judged on the difference (logic levels, glitches) | measure names from the testbench's `.measure` lines |
+| `simulator.jobs`, `simulator.args` | parallel runs; extra Spectre arguments | |
+
+A corner change (voltage, temperature, models) is a change of the testbench, not of the config: say which testbench
+lines the user must change, do not write them. Check the config with `python3 -m pexreduce check CONFIG` (it checks that
+the testbench exists, has `{NETLIST}` and `.measure` lines).
+
+### A6. What-if in block mode
+
+The change file is the same (A2), with these differences:
+- Levels: `mode: reduced` or `mode: polygon` only (no `pi`).
+- Stage K = the output net of the K-th cell, cells in logic-depth order from the inputs (`explain --list`). Any net
+  also by name; `scope: {inst: X}` for one instance (e.g. a flip-flop).
+- The result is the change of every `.measure` of the user's testbench (e.g. `d_clk_vend 135.5p -> 148.3p (+9.46 %)`),
+  not a delay / slew per output. Report those lines as the tool prints them; a measure that does not move may simply
+  not be exercised by the testbench.
 
 ---
 

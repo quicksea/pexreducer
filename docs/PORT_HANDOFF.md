@@ -55,7 +55,12 @@ deck(netlist, event, workdir, saves=(), save_all=False, stop=None, init_nodes=No
 run(workdir) -> None          launch; raise RuntimeError on failure; skip if REUSE and the deck is unchanged
 waveforms(workdir) -> {name: [values], 'time': [...]}   top-level names as saved; internal as XDUT.<node>
 REUSE = True                  module attribute
-configure(sim_cfg)            optional: read simulator.path (executable) from the run config
+configure(sim_cfg)            optional: read simulator.path (executable) and simulator.args from the run config
+# block mode (mode: block, docs/BLOCK_MODE.md) also needs:
+run_testbench(workdir, name)  run the user's testbench file as it is; skip if REUSE and unchanged
+measures(workdir, name) -> {measure name (lower case): value or None if it failed}   (.measure results)
+init_lines(instance, [(node, volts)], mode, spice) -> [lines]   nodeset / ic on nodes inside the instance
+SPICE_EXT = ('.sp', ...)      optional: testbench extensions read as SPICE (decides spice=True above)
 ```
 - What changes: deck syntax (`.tran`, `.option post`, PWL sources, `.ic` / `.nodeset`, `.include`, `.temp`), the
   launcher, the waveform reader (NanoSpice output format: get a sample first).
@@ -87,7 +92,7 @@ No LLM can port a format it has not seen. Before writing code, collect:
 | 2 | `python3 -m pexreduce selftest --adapter FILE.dspf --format glory-dspf [--profile P]` | `0 fail`; WARN only for missing coordinates if the DSPF has none | the FAIL line names what is missing (layer, device pin net, node) |
 | 3 | `python3 -m pexreduce selftest --sim nanospice --sim-path EXE --models models/7nm_TT.pm` | delay within 2 %, slew within 5 % of the Spectre reference (13.33 ps / 18.40 ps) | deck, launcher or waveform reader; read the simulator log in the printed folder |
 | 4 | `./demo_new_case.sh` (with the run config's backend / format set to yours) | all PASS | the step that fails names the command; run it alone |
-| 5 | `./quickdemo.sh` | `27 of 27 checks passed` (Spectre) | see below for a new simulator |
+| 5 | `./quickdemo.sh` | `32 of 32 checks passed` (Spectre) | see below for a new simulator |
 
 **A new simulator and step 5:** `quickdemo_expected.yaml` was recorded with Spectre. First run the demo with the new
 backend and compare every level's error with the Spectre values: each should agree within about 1 percentage point

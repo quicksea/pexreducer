@@ -509,39 +509,77 @@ def _with_devices(ckt, dev_new):
 
 
 def full_with_devices(ctx, dev_new, path: Path, inserts=None, base_dir='.') -> Path:
-    """copy of the full DSPF with the device lines changed (parameters replaced or appended) and inserts added"""
-    lines = Path(ctx.dspf_path).read_text(errors='replace').splitlines()
+    """copy of the full DSPF with the device lines changed (parameters replaced or appended) and inserts added
+    (elements moved by a series insert, the new elements before the last .ENDS). Line by line: the DSPF is never
+    read into memory as a whole."""
     todo = dict(dev_new)
-    i = 0
-    while i < len(lines) and todo:
-        tok = lines[i].split(None, 1)[0] if lines[i].strip() else ''
-        if tok in todo:
-            j = i + 1
-            while j < len(lines) and lines[j].startswith('+'):
-                j += 1
-            for k, v in todo.pop(tok).items():
-                pat = re.compile(rf'(?i)(\s){re.escape(k)}\s*=\s*\S+')
-                for m in range(i, j):
-                    if pat.search(lines[m]):
-                        lines[m] = pat.sub(rf'\g<1>{k}={v}', lines[m], count=1)
-                        break
-                else:
-                    lines[i] += f' {k}={v}'
-            i = j
-            continue
-        i += 1
-    if todo:
-        raise SystemExit(f'full: device line(s) not found in the DSPF: {", ".join(list(todo)[:4])}')
+    moved, add = {}, []
     if inserts:
         from . import insert as INS
-        lines = INS.full_text(lines, ctx.ckt, inserts, ctx.cinfo, base_dir)
+        ck = ctx.ckt
+        if getattr(ctx, 'stream', False):                  # the loaded nets only (inserts were focused)
+            from . import stream as STM
+            ck = STM.plain(ck)
+        moved, add = INS.full_edits(ck, inserts, ctx.cinfo, base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('\n'.join(lines) + '\n')
+    held = None                                            # from the last .ENDS seen: written after the inserts
+
+    def emit(stmt, fo):
+        nonlocal held
+        if not stmt:
+            return
+        tok = stmt[0].split(None, 1)[0] if stmt[0].strip() else ''
+        if tok in todo:
+            for k, v in todo.pop(tok).items():
+                pat = re.compile(rf'(?i)(\s){re.escape(k)}\s*=\s*\S+')
+                for m in range(len(stmt)):
+                    if pat.search(stmt[m]):
+                        stmt[m] = pat.sub(rf'\g<1>{k}={v}', stmt[m], count=1)
+                        break
+                else:
+                    stmt[0] += f' {k}={v}'
+        if moved:
+            t2 = stmt[0].split()
+            if t2 and t2[0] in moved:
+                t2[1], t2[2] = moved.pop(t2[0])
+                stmt[0] = ' '.join(t2)
+        if inserts and re.match(r'(?i)^\s*\.ends', stmt[0]):
+            if held is not None:
+                fo.write(''.join(x + '\n' for x in held))
+            held = list(stmt)
+            return
+        if held is not None:
+            held += stmt
+        else:
+            fo.write(''.join(x + '\n' for x in stmt))
+
+    with open(ctx.dspf_path, errors='replace') as fi, open(path, 'w') as fo:
+        stmt: List[str] = []
+        for ln in fi:
+            ln = ln.rstrip('\n')
+            if ln.startswith('+') and stmt:
+                stmt.append(ln)
+                continue
+            emit(stmt, fo)
+            stmt = [ln]
+        emit(stmt, fo)
+        if todo:
+            raise SystemExit(f'full: device line(s) not found in the DSPF: {", ".join(list(todo)[:4])}')
+        if moved:
+            raise SystemExit(f'--full insert: element line(s) not found in the DSPF: {", ".join(moved)}')
+        if inserts:
+            if held is None:
+                raise SystemExit('--full insert: no .ENDS in the DSPF')
+            fo.write(''.join(x + '\n' for x in add + held))
     return path
 
 
 # ------------------------------------------------------------------ simulation
 def _init_nodes(ctx, nodes_by_net: Dict[str, str]):
+    if getattr(ctx, 'block', False):                     # block mode: init.nets in volts, inside init.instance
+        nets = (ctx.cfg.get('init') or {}).get('nets') or {}
+        up = {str(k).upper(): v for k, v in nodes_by_net.items() if k}
+        return [(up[n.upper()], float(v)) for n, v in nets.items() if n.upper() in up]
     if not ctx.ev.init:
         return []
     from . import init as INIT
@@ -554,6 +592,8 @@ def _simulate(ctx, pairs, wd: Path, simdirs=None):
     (simulator.jobs, as in `run`); simdirs[tag] overrides the run folder (shared, cached base)."""
     from concurrent.futures import ThreadPoolExecutor
     from . import run as R
+    if getattr(ctx, 'block', False):
+        return _simulate_block(ctx, pairs, wd, simdirs)
     saves = [ctx.ev.trigger_pin] + [x for o in ctx.sel.outputs for x in (o, o + '_far')]
     simdirs = simdirs or {}
 
@@ -571,6 +611,38 @@ def _simulate(ctx, pairs, wd: Path, simdirs=None):
             print(f'  WARNING: init state not held in {tag}: {bad[:2]}')
         out[tag] = R.measure(wf, ctx.ev, ctx.sel.outputs, ctx.cfg['verify']['metrics'])
     return out
+
+
+def _simulate_block(ctx, pairs, wd: Path, simdirs=None):
+    """block mode: the user's testbench on each netlist ({NETLIST}), init as in the run; -> {tag: {measure: value}}"""
+    from concurrent.futures import ThreadPoolExecutor
+    import inspect
+    from . import backends as B
+    from . import block as BL
+    SIM = B.use(ctx.cfg)
+    SIM.REUSE = True
+    simdirs = simdirs or {}
+    has_dep = 'depends' in inspect.signature(SIM.run_testbench).parameters
+
+    def one(p):
+        tag, nl, ini = p
+        d = Path(simdirs.get(tag, wd / tag))
+        name = BL._testbench(SIM, ctx.cfg, tag, str(nl), d, ini)
+        if has_dep:
+            SIM.run_testbench(d, name, depends=BL._depends(str(nl)))
+        else:
+            SIM.run_testbench(d, name)
+        return tag, SIM.measures(d, name)
+    jobs = max(1, min(int(ctx.cfg['simulator'].get('jobs', 4)), len(pairs)))
+    try:
+        with ThreadPoolExecutor(max_workers=jobs) as ex:
+            done = dict(ex.map(one, pairs))
+    except RuntimeError as e:
+        raise SystemExit(f'whatif stopped: {e}')
+    if ctx.cfg['verify']['measures'] != 'all':
+        keep = set(ctx.cfg['verify']['measures'])
+        done = {t: {k: v for k, v in m.items() if k in keep} for t, m in done.items()}
+    return {tag: done[tag] for tag, _, _ in pairs}
 
 
 def _write_if_changed(write, path: Path):
@@ -630,6 +702,7 @@ def main(args) -> int:
     if spec['exact']:
         return _exact(args, spec)
     ctx = Context(args.config, spec['event'], spec['tol'])
+    _BLOCK_UNITS[0] = bool(getattr(ctx, 'block', False))
     from . import backends as B
     PNAME.clear()
     PNAME.update(B.profile(ctx.cfg).device_params)
@@ -646,6 +719,7 @@ def main(args) -> int:
     tag = 'path' if spec['scope']['path'] else ('+'.join(nets[:3]) + (f'+{len(nets) - 3}' if len(nets) > 3 else '')
                                                  or '+'.join(u['insts'][0] for u in all_units if u['insts'])
                                                  or 'insert')
+    tag = re.sub(r'[^A-Za-z0-9_.+-]', '_', tag)           # net names with '/' (hierarchical): one folder level
     import time as _time
     wd = Path(ctx.cfg['output_dir']) / ctx.ev.name / 'whatif' / \
         f"{_time.strftime('%Y%m%d_%H%M%S')}_{spec['mode']}_{tag}"      # one folder per call: pages keep their files
@@ -674,6 +748,22 @@ def main(args) -> int:
     if all_units:
         report.table('Scope', ['unit', 'nets (R/C changes)', 'cells (MOSFET changes)'],
                      [[u['label'], ' '.join(u['nets']), ' '.join(u['insts'])] for u in all_units])
+    if getattr(ctx, 'stream', False):                     # stream: load the nets this what-if touches
+        from . import stream as STM
+
+        def strings(x):
+            if isinstance(x, str):
+                yield x
+            elif isinstance(x, dict):
+                for v in x.values():
+                    yield from strings(v)
+            elif isinstance(x, (list, tuple)):
+                for v in x:
+                    yield from strings(v)
+        toks = list(nets) + list(spec['set']) + [e for r in spec['rules'] for e in (r['elements'] or [])]
+        toks += [str(k) for k in ((ctx.cfg.get('init') or {}).get('nets') or {})]
+        toks += [t for ins in spec['insert'] for k, v in ins.items() if k in ('between', 'series') for t in strings(v)]
+        ctx.focus(STM.nets_of_tokens(ctx.ckt._ix, toks, ctx.cinfo))
     lv = _Level(ctx, spec['mode'])
     lv.base_dir = spec['base_dir']
     names = lv.names_on(nets)
@@ -724,7 +814,19 @@ def main(args) -> int:
                     variants.append((f'each{k}', n_, d_, i_))
                     each_units.append(u)
         res = lv.simulate(variants, wd)
-        _report_sim(res, f"{spec['mode']} netlists")
+        why = ''
+        if getattr(ctx, 'block', False):                   # block: base vs what-if waveforms of your testbench
+            try:
+                bw = _block_waves(ctx, lv, all_units, wd)
+                if bw.get('svg'):
+                    print(f"  waveforms, base vs what-if (your testbench): {bw['svg']}")
+                if bw.get('static'):
+                    why = (f"{', '.join(bw['static'])} {'does' if len(bw['static']) == 1 else 'do'} not switch in your "
+                           f"testbench ({'; '.join(bw['static_txt'])}): a change there cannot move a measure. "
+                           'Pick a net that switches (the Run tab waterfall lists them) or change the testbench.')
+            except Exception as e:                         # a drawing problem never stops the what-if
+                print(f'  waveform comparison skipped ({type(e).__name__}: {e})')
+        _report_sim(res, f"{spec['mode']} netlists", why=why)
         if len(each_units) >= 2:
             _report_each(res, each_units)
         if spec['full']:
@@ -774,7 +876,7 @@ def _multi(args, cases) -> int:
                          'give it in every case (or in none: then it is a check)')
     simulate = all(sims) and not args.check
     cfg, events = load(args.config)
-    ev = cases[0][1].get('event') or events[0].name
+    ev = 'block' if cfg.get('mode') == 'block' else (cases[0][1].get('event') or events[0].name)
     report.set_run(cfg['output_dir'], ev)
     group = f"{_time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
     labels = [lb for lb, _ in cases]
@@ -825,13 +927,13 @@ def _multi(args, cases) -> int:
         m = re.search(r'(?m)^page: (.+)$', out)
         h = byp.get(Path(m.group(1)).name, {}) if m else {}
         for mk in h.get('metrics', {}):
-            if mk not in keys and (mk.endswith('delay_ps') or mk.endswith('slew_ps')):
+            if mk not in keys and (cfg.get('mode') == 'block' or mk.endswith('delay_ps') or mk.endswith('slew_ps')):
                 keys.append(mk)
         err = '' if rc == 0 else next((ln for ln in reversed(out.splitlines()) if ln.strip()), '')
         cases_out.append(dict(label=labels[k - 1], page=h.get('page', ''), rc=rc, changes=h.get('changes', ''),
                               headline=h.get('headline', '') or err, metrics=h.get('metrics', {})))
     keys.sort(key=lambda s: not s.endswith('delay_ps'))          # delays first, in the order the cases report them
-    pct = lambda v: f'{100 * (v[1] - v[0]) / v[0]:+.2f}%' if v and v[0] else ''
+    pct = lambda v: f'{100 * (v[1] - v[0]) / abs(v[0]):+.2f}%' if v and v[0] and v[1] is not None else ''
     for k, c in enumerate(cases_out, 1):
         rows.append([k, c['label'], c['changes'] if c['rc'] == 0 else 'FAILED: ' + c['headline']]
                     + [pct(c['metrics'].get(mk)) for mk in keys]
@@ -1003,14 +1105,24 @@ class _Level:
                 shared.mkdir(parents=True, exist_ok=True)
                 path = shared / 'base.sp'
                 simdirs[tag] = shared / 'sim'
-            if self.mode in ('polygon', 'pi'):
+            if self.mode in ('polygon', 'pi') or getattr(ctx, 'block', False):     # block: flat, drop-in port order
                 from .emit import spice
                 nodes_by_net = {}
                 for n, nd in ck.nodes.items():
                     nodes_by_net.setdefault(nd.net, n)
                 title = f'{ctx.ev.name} {self.mode} level, {tag}'
-                nl = _write_if_changed(lambda p: spice.write(ck, p, title=title), path) if not changed \
-                    else spice.write(ck, path, title=title)
+                if self.mode == 'polygon' and getattr(ctx, 'stream', False):
+                    # stream: the run's polygon netlist, changed line by line (the level is not in memory)
+                    from . import stream as STM
+                    base_nl = Path(ctx.cfg['output_dir']) / 'polygon' / f'{ctx.ckt.name}_polygon.sp'
+                    if not base_nl.is_file():
+                        raise SystemExit(f'what-if on the polygon level with reduce.engine stream needs the polygon '
+                                         f'netlist of the run ({base_nl}): run with levels.polygon.netlist: true')
+                    nl = _write_if_changed(lambda p: shutil.copyfile(base_nl, p), path) if not changed \
+                        else STM.write_polygon_variant(base_nl, ck, self.ckt, path)
+                else:
+                    nl = _write_if_changed(lambda p: spice.write(ck, p, title=title), path) if not changed \
+                        else spice.write(ck, path, title=title)
                 pairs.append((tag, nl, _init_nodes(ctx, nodes_by_net)))
             else:
                 from .emit import readable
@@ -1060,27 +1172,171 @@ def _dev_table(rows, explicit, spec):
                  rows, nt)
 
 
-def _report_sim(res, label, record='main'):
+_BLOCK_UNITS = [False]       # set by main: block-mode measures are raw values (s, V, C ...), not ps
+
+
+def _block_waves(ctx, lv, units, wd: Path) -> dict:
+    """block what-if: one row per scope net and output port (and the first input that moves), base (blue) and
+    what-if (orange, dashed) from the two runs of your testbench -> waves_compare.svg; scope nets that stay put"""
+    from html import escape
+    from .emit import waves as W
+    from .sim import psf
+    level = 'polygon' if lv.mode == 'polygon' else f'tol{ctx.tol}'
+    dirs = [wd.parent / f'_base_{level}' / 'sim', wd / 'whatif']
+    raws = []
+    for d in dirs:
+        r = sorted(f for f in (d / 'raw').glob('*.tran*') if f.is_file()) if (d / 'raw').is_dir() else []
+        if not r:
+            return {}
+        raws.append(r[0])
+    from .block import MAX_WAVE_BYTES
+    if any(r.stat().st_size > MAX_WAVE_BYTES for r in raws):
+        print('  waveform comparison skipped: the waveform files are over 1 GB (save fewer nets in the testbench)')
+        return {}
+    names = [set(psf.signal_names(r)) for r in raws]
+    both = names[0] & names[1]
+    ck = lv.ckt
+    ports = list(ck.ports)
+    scope = []
+    for u in units:
+        for n in u.get('nets') or []:
+            if n not in scope:
+                scope.append(n)
+    scope = scope[:4]
+    sup = {s.upper() for s in (ctx.ev.supplies or {})}
+    srcs = [p for p in getattr(ctx.ev, 'sources', []) if p in both]
+    outs = [p for p in ctx.ev.outputs if p in both and p not in scope][:6]
+    pre = None
+    for x in sorted(both):
+        if '.' in x:
+            head, tail = x.split('.', 1)
+            if tail in ck.nodes:
+                pre = head + '.'
+                break
+
+    def key(net):
+        if net in ports:
+            return net if net in both else None
+        if pre is None:
+            return None
+        devs = {d.name for d in ck.devices}
+        nd = W._save_node(ck, net, devs)
+        cand = ([nd] if nd else []) + list(ck.nets[net].nodes if net in ck.nets else [])
+        return next((pre + c for c in cand if pre + c in both), None)
+    rows = [(n, key(n), 'scope') for n in scope] + [(p, p, 'output') for p in outs]
+    rows = [r for r in rows if r[1]]
+    keep = {k for _, k, _ in rows} | set(srcs)
+    wb, ww = psf.read_tran(raws[0], keep), psf.read_tran(raws[1], keep)
+    tb, tw = wb['time'], ww['time']
+    allv = [v for k in keep for v in wb[k]]
+    lo, hi = min(allv + [0.0]), max(allv) if allv else 1.0
+    mid, sw = (lo + hi) / 2, (hi - lo) or 1.0
+    x_src = sorted((W._crossings(tb, wb[p], mid)[0][0], p) for p in srcs if W._crossings(tb, wb[p], mid))
+    if x_src:
+        rows.insert(0, (x_src[0][1], x_src[0][1], 'input'))
+    static, stxt, info = [], [], []
+    for n, k, kind in rows:
+        vb, vw = wb[k], ww[k]
+        moving = (max(vb) - min(vb)) > 0.1 * sw
+        xb = [x for x, _ in W._crossings(tb, vb, mid) if x > tb[0]]
+        xw = [x for x, _ in W._crossings(tw, vw, mid) if x > tw[0]]
+        if kind == 'scope' and not moving:
+            static.append(n)
+            stxt.append(f'{n} stays at {sum(vb) / len(vb):.2f} V')
+        info.append((n, k, kind, moving, xb, xw))
+    xs = [x for _, _, _, m, xb, xw in info if m for x in xb + xw]
+    t0, t1 = (min(xs) - 150e-12, max(xs) + 200e-12) if xs else (tb[0], tb[-1])
+    t0, t1 = max(t0, tb[0]), min(t1, tb[-1])
+    lab_w, plot_w, num_w, row_h, top = 190, 620, 300, 46, 64
+    Wd, H = lab_w + plot_w + num_w + 20, top + row_h * len(info) + 34
+    X = lambda x: lab_w + (x - t0) / ((t1 - t0) or 1) * plot_w
+    BLUE, ORANGE, INK, MUTE, GRID = W.BLUE, W.ORANGE, W.INK, W.MUTE, W.GRID
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{Wd}" height="{H}" viewBox="0 0 {Wd} {H}" {W.FONT}>',
+         f'<rect width="{Wd}" height="{H}" fill="#fff"/>',
+         f'<text x="10" y="20" font-size="14" font-weight="700" fill="{INK}">what-if at the {lv.mode} level: '
+         f'your testbench, base vs what-if</text>',
+         f'<text x="10" y="38" font-size="11" fill="{MUTE}">blue = base, orange dashed = what-if · rows: the first input '
+         f'that moves, the changed (scope) nets, the outputs · right: 50 % crossings, base -> what-if</text>']
+    span = t1 - t0
+    tick = next((s_ for s_ in (5e-12, 10e-12, 20e-12, 50e-12, 100e-12, 200e-12, 500e-12, 1e-9, 2e-9, 5e-9, 10e-9,
+                               20e-9, 50e-9, 100e-9) if span / s_ <= 10), span / 10)
+    k0 = int(t0 / tick)
+    while k0 * tick <= t1:
+        x = k0 * tick
+        k0 += 1
+        if x < t0:
+            continue
+        o.append(f'<line x1="{X(x):.1f}" y1="{top - 6}" x2="{X(x):.1f}" y2="{H - 28}" stroke="{GRID}"/>')
+        o.append(f'<text x="{X(x):.1f}" y="{H - 12}" font-size="10" fill="{MUTE}" text-anchor="middle">'
+                 f'{x * 1e9:.3g} ns</text>')
+    for i, (n, k, kind, moving, xb, xw) in enumerate(info):
+        y0 = top + i * row_h
+        Y = lambda v, y0=y0: y0 + row_h - 7 - (v - lo) / sw * (row_h - 14)
+        if i % 2:
+            o.append(f'<rect x="0" y="{y0}" width="{Wd}" height="{row_h}" fill="#f7f8fa"/>')
+        col = '#c0392b' if kind == 'scope' else INK
+        o.append(f'<text x="10" y="{y0 + row_h / 2}" font-size="12" font-weight="700" fill="{col}">{escape(n)}</text>')
+        o.append(f'<text x="10" y="{y0 + row_h / 2 + 14}" font-size="10" fill="{MUTE}">'
+                 f'{"changed net" if kind == "scope" else kind}</text>')
+        o.append(f'<polyline points="{W._poly(tb, wb[k], t0, t1, X, Y)}" fill="none" stroke="{BLUE}" stroke-width="2"/>')
+        o.append(f'<polyline points="{W._poly(tw, ww[k], t0, t1, X, Y)}" fill="none" stroke="{ORANGE}" '
+                 f'stroke-width="2" stroke-dasharray="6 4"/>')
+        if not moving:
+            txt, c2 = f'does not switch (stays at {sum(wb[k]) / len(wb[k]):.2f} V)', '#c0392b' if kind == 'scope' else MUTE
+        else:
+            a = [x for x in xb if t0 <= x <= t1][:1]
+            b = [x for x in xw if t0 <= x <= t1][:1]
+            if a and b:
+                txt, c2 = f'{a[0] * 1e9:.4f} -> {b[0] * 1e9:.4f} ns ({(b[0] - a[0]) * 1e12:+.2f} ps)', INK
+            else:
+                txt, c2 = ('no 50 % crossing in the what-if' if a else 'no 50 % crossing in the window'), MUTE
+        o.append(f'<text x="{lab_w + plot_w + 10}" y="{y0 + row_h / 2 + 4}" font-size="11" fill="{c2}">'
+                 f'{escape(txt)}</text>')
+    o.append('</svg>')
+    f = wd / 'waves_compare.svg'
+    f.write_text('\n'.join(o))
+    return dict(svg=str(f), static=static, static_txt=stxt)
+
+
+def _report_sim(res, label, record='main', why=''):
     from . import report
     print(f'  simulated ({label}, same stimulus):')
-    rows, hidden = [], 0
+    rows = []
     pcs = {}
+    blk = _BLOCK_UNITS[0]
+    from .report import _si
+    fv = (lambda v: 'failed' if v is None else _si(v)) if blk else (lambda v: f'{v:.2f} ps')
     for k in res['base']:
-        b, w = res['base'][k], res['whatif'][k]
-        pc = 100 * (w - b) / b if b else 0.0
+        b, w = res['base'][k], res['whatif'].get(k)
+        if b is None or w is None:
+            print(f'    {k:22s} {fv(b):>9s} -> {fv(w):>9s}  (measure failed)')
+            rows.append([k, fv(b), fv(w), 'failed'])
+            continue
+        pc = 100 * (w - b) / abs(b) if b else 0.0
         pcs[k] = pc
-        print(f'    {k:22s} {b:9.2f} -> {w:9.2f} ps  ({pc:+.2f}%)')
-        if abs(pc) >= 0.01:
-            rows.append([k, f'{b:.2f} ps', f'{w:.2f} ps', f'{pc:+.2f}%'])
-        else:
-            hidden += 1
-    report.table(f'Simulation: {label}', ['metric', 'base', 'what-if', 'change'], rows,
-                 f'{hidden} metrics changed by less than 0.01% (not listed; see the console output)' if hidden else '')
+        print(f'    {k:22s} {fv(b):>9s} -> {fv(w):>9s}  ({pc:+.2f}%)' if blk else
+              f'    {k:22s} {b:9.2f} -> {w:9.2f} ps  ({pc:+.2f}%)')
+        rows.append([k, fv(b), fv(w), f'{pc:+.2f}%'])      # every metric, a zero change too
+    report.table(f'Simulation: {label}', ['measure (your testbench)' if blk else 'metric', 'base', 'what-if', 'change'], rows,
+                 'every metric is listed; 0.00 % = no change at this resolution')
     if report.REC is not None and record == 'main':
-        report.REC.metrics = {k: (res['base'][k], res['whatif'][k]) for k in res['base']}
+        report.REC.metrics = {k: (res['base'][k], res['whatif'][k]) for k in pcs}
         delays = [k for k in pcs if 'delay' in k] or list(pcs)
+        if not delays:
+            report.REC.headline = 'every measure failed'
+            return
         k1 = max(delays, key=lambda k: abs(pcs[k]))
-        h = f"{k1} {res['base'][k1]:.2f} -> {res['whatif'][k1]:.2f} ps ({pcs[k1]:+.2f}%)"
+        if blk:
+            k1 = max(pcs, key=lambda k: abs(pcs[k]))
+            if abs(pcs[k1]) < 0.01:
+                report.REC.headline = (f'every measure unchanged (+0.00%, {len(pcs)} measures)'
+                                       + (f'; {why}' if why else ''))
+                if why:
+                    print(f'  note: {why}')
+                    report.note(why)
+                return
+        h = (f"{k1} {fv(res['base'][k1])} -> {fv(res['whatif'][k1])} ({pcs[k1]:+.2f}%)" if blk else
+             f"{k1} {res['base'][k1]:.2f} -> {res['whatif'][k1]:.2f} ps ({pcs[k1]:+.2f}%)")
         slews = [k for k in pcs if 'slew' in k]
         if slews:
             k2 = max(slews, key=lambda k: abs(pcs[k]))
@@ -1088,13 +1344,13 @@ def _report_sim(res, label, record='main'):
         report.REC.headline = h
     elif report.REC is not None and record == 'full':
         report.REC.headline += '; full DSPF: ' + ', '.join(
-            f'{k} {100 * (res["whatif"][k] - res["base"][k]) / res["base"][k]:+.2f}%'
-            for k in list(res['base'])[:2])
+            f'{k} {pcs[k]:+.2f}%' for k in list(pcs)[:2])
 
 
 def _report_each(res, units):
     from . import report
     keys = [k for k in res['base'] if k.endswith('delay_ps')] or list(res['base'])
+    keys = [k for k in keys if all(res[t].get(k) is not None for t in res) and res['base'][k]]   # failed / zero: skip
     moved = lambda m: any(abs(res[t][m] - res['base'][m]) > 1e-4 * abs(res['base'][m])
                           for t in res if t != 'base')
     keys = [m for m in keys if moved(m)] or keys[:2]

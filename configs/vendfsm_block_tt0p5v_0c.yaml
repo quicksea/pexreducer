@@ -1,0 +1,35 @@
+# Block mode: the vending-machine state machine (VENDFSM, 4 flip-flops, 216 transistors).
+# No trigger: the whole netlist is reduced, and YOUR testbench (with .measure lines) runs on every level.
+# The start state (credit 10c) is set with init: (nodeset on the flops' slave latches). See docs/BLOCK_MODE.md.
+name: vendfsm_block_tt0p5v_0c
+mode: block
+input:
+  netlist: ../inputs/vendfsm/VENDFSM_xact3d.dspf
+  format: xact-dspf
+  cdl: ../inputs/vendfsm/VENDFSM.cdl
+  top: VENDFSM
+testbench: ../inputs/vendfsm/tb_vendfsm_block.sp   # {NETLIST} = each level's netlist
+supplies: [VDD, VSS]                               # rail names; the testbench drives them
+reduce:
+  tol: 0.3
+levels:
+  polygon: {netlist: true, sim: true}
+  reduced: {netlist: true, sim: true}
+  cdl:     {sim: true}
+init:
+  instance: XDUT            # the block's instance name in the testbench
+  mode: nodeset
+  nets:                     # DFFHQNx1 slave latch: SH = stored D, SS = its complement (volts)
+    XF1/SH: 0.5             # S1 = 1: credit 10c
+    XF1/SS: 0
+    XF0/SH: 0
+    XF0/SS: 0.5
+    XFV/SH: 0
+    XFV/SS: 0.5
+    XFC/SH: 0
+    XFC/SS: 0.5
+verify:
+  target: 0.05              # every measure within 5 % of the full DSPF
+  abs: {cr1_start: 0.05, vend_start: 0.05}    # logic levels: judged on volts
+simulator: {jobs: 4}
+output_dir: ../runs/{name}

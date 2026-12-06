@@ -1,0 +1,7 @@
+# file: c2_vend_out_2xfinger_reduced
+# question: what if the VEND output inverter XOV had 2x fingers? (faster edge at VEND, more load on the flop output)
+mode: reduced
+scope: {inst: XOV}
+devices:
+  - {set: {NF: "*2"}}
+sim: true

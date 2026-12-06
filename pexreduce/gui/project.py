@@ -47,12 +47,22 @@ def config_info(root: Path, p: Path) -> dict:
         d['error'] = str(e)
         return d
     out_dir = Path(cfg['output_dir'])
-    tr = cfg['trigger']
+    tr = cfg.get('trigger') or {}
     d.update(name=cfg['name'], events=[e.name for e in events], output_dir=rel(root, out_dir) or str(out_dir),
-             trigger=f"{tr['pin']} {tr.get('edge', 'rise')} @ {tr.get('t', '1n')}",
+             trigger=(f"{tr['pin']} {tr.get('edge', 'rise')} @ {tr.get('t', '1n')}" if cfg.get('mode') != 'block'
+                      else f"block: {Path(cfg['testbench']).name}"),
              netlist=Path(cfg['input']['netlist']).name, top=cfg['input'].get('top', ''))
+    d['mode'] = cfg.get('mode', 'event')
+    if d['mode'] == 'block':
+        ini = cfg.get('init') or {}
+        tb = Path(cfg['testbench'])
+        d.update(testbench=rel(root, tb) if tb.exists() else '', testbench_name=tb.name, testbench_path=str(tb),
+                 init=(f"{ini.get('mode', 'nodeset')} on {len(ini['nets'])} nets inside {ini.get('instance')}"
+                       if ini.get('nets') else ''),
+                 target=float(cfg['verify']['target']), abs=cfg['verify'].get('abs') or {})
     d['run'] = run_info(root, out_dir)
-    d['levels'] = {k: {'netlist': v['netlist'], 'sim': v['sim']} for k, v in cfg['levels'].items()}
+    lv_keys = C.BLOCK_LEVELS if d['mode'] == 'block' else list(cfg['levels'])
+    d['levels'] = {k: {'netlist': v['netlist'], 'sim': v['sim']} for k, v in cfg['levels'].items() if k in lv_keys}
     d['has_cdl'] = bool(cfg['input'].get('cdl'))
     return d
 
@@ -62,6 +72,14 @@ def run_info(root: Path, out_dir: Path) -> dict:
     summ = out_dir / 'summary.csv'
     if not summ.exists():
         return dict(exists=False)
+    rj = out_dir / 'report.json'
+    if rj.exists():
+        try:
+            j = json.loads(rj.read_text())
+        except Exception:
+            j = {}
+        if j.get('mode') == 'block':
+            return _block_run_info(root, out_dir, summ, j)
     rows = list(csv.DictReader(summ.open()))
     levels = []
     for r in rows:
@@ -108,6 +126,58 @@ def run_info(root: Path, out_dir: Path) -> dict:
                 history=rel(root, out_dir / 'report' / 'explain' / 'index.html'), levels=levels, waves=waves)
 
 
+_TB_EXT = ('.sp', '.spi', '.cir', '.spice', '.net', '.ckt')
+
+
+def _block_run_info(root: Path, out_dir: Path, summ: Path, j: dict) -> dict:
+    """a block-mode run (block.py): one row per level, and the measures (value, error) per level"""
+    ref = j.get('reference') or {}
+    names = j.get('measures') or sorted(ref)
+    levels, meas = [], []
+    for L in j.get('levels') or []:
+        st, r = L.get('stats') or {}, L.get('result') or {}
+        status = r.get('status') or ('REFERENCE' if L['level'] == 'dspf' and ref else 'NOT VERIFIED')
+        nl = L.get('netlist') or ''
+        sd = out_dir / L['level'] / 'sim'
+        if L.get('measures') is None:                    # not simulated in this run: no stale links to an older one
+            sd = out_dir / '.no_sim_in_this_run'
+        levels.append(dict(event='block', level=L.get('label', L['level']), key=L['level'],
+                           R=st.get('R', ''), C=(st.get('C', 0) - st.get('Cc', 0)) if st else '', Cc=st.get('Cc', ''),
+                           MOSFET=st.get('devices', ''), status=status,
+                           worst=f"{r['worst']:.3f}" if r.get('worst') is not None and L['level'] != 'dspf' else '',
+                           bad=r.get('bad') or [],
+                           netlist=rel(root, nl) if nl and L['level'] != 'dspf' else '',
+                           path=str(Path(nl).resolve()) if nl and L['level'] == 'dspf' else '',
+                           sim=rel(root, sd) if sd.exists() else '',
+                           testbench=rel(root, next(iter(sorted(f for f in sd.iterdir() if f.suffix.lower() in
+                                                                (*_TB_EXT, '.scs'))), '')) if sd.exists() else '',
+                           mt0=rel(root, next(iter(sorted(sd.glob('*.mt0'))), '')) if sd.exists() else '',
+                           log=rel(root, sd / 'spectre.log') if (sd / 'spectre.log').exists() else ''))
+    sim_lv = [L for L in j.get('levels') or [] if L['level'] != 'dspf' and L.get('measures') is not None]
+    for n in names:
+        row = dict(name=n, ref=ref.get(n), abs=(j.get('abs') or {}).get(n), levels=[])
+        for L in sim_lv:
+            r = L.get('result') or {}
+            e = (r.get('err') or {}).get(n)
+            row['levels'].append(dict(value=(L.get('measures') or {}).get(n), err=e if isinstance(e, (int, float)) else None,
+                                      note=e if isinstance(e, str) else '', bad=n in (r.get('bad') or [])))
+        meas.append(row)
+    try:
+        ev0 = (json.loads((out_dir / 'report' / 'run.json').read_text()).get('events') or [{}])[0]
+    except Exception:
+        ev0 = {}
+    ex = lambda p: rel(root, p) if p and Path(p).exists() else ''
+    wv = ev0.get('waves') or {}
+    hist = out_dir / 'report' / 'explain' / 'index.html'
+    return dict(exists=True, mode='block', target=j.get('target'),
+                when=time.strftime('%Y-%m-%d %H:%M', time.localtime(summ.stat().st_mtime)),
+                report=rel(root, out_dir / 'report' / 'index.html'), summary=rel(root, out_dir / 'summary.md'),
+                schematic=ex(ev0.get('schematic')), prelayout=ex(ev0.get('prelayout')),
+                history=rel(root, hist) if hist.exists() else '', levels=levels, measures=meas,
+                waves=[dict(event='block', waterfall=ex(wv.get('waterfall')), neighbours=ex(wv.get('neighbours')),
+                            note=wv.get('note', ''))] if wv.get('waterfall') else [], measure_levels=[L.get('label') for L in sim_lv])
+
+
 # ------------------------------------------------------------------ pasted configs (P1)
 import re as _re
 _NAME = _re.compile(r'^[A-Za-z0-9_.-]{1,80}$')
@@ -130,6 +200,9 @@ def _unknown_keys(d: dict) -> List[str]:
     Checked: the top level, input and trigger (their full key sets are known); other sections are not checked."""
     from ..config import DEFAULTS
     sub = {'input': set(DEFAULTS['input']) | {'netlist', 'top'}, 'trigger': {'pin', 'edge', 't', 'tr'}}
+    if d.get('mode') == 'block':
+        sub['verify'] = {'enable', 'target', 'abs', 'measures', 'fail_exit_code', 'reference'}
+        sub['init'] = {'instance', 'mode', 'nets'}
     out = [k for k in d if k not in DEFAULTS and k not in TOP_KEYS_EXTRA]
     for k, keys in sub.items():
         if isinstance(d.get(k), dict):
@@ -165,7 +238,7 @@ def check_text(root: Path, name: str, text: str, where: Path = None, new: bool =
     if not isinstance(data, dict):
         res['error'] = 'the YAML must be a mapping (key: value lines), not a list or a single value'
         return res
-    for k in ('input', 'trigger', 'supplies'):
+    for k in (('input', 'testbench') if data.get('mode') == 'block' else ('input', 'trigger', 'supplies')):
         if k not in data:
             res['error'] = f'missing required key: {k}'
             return res
@@ -194,6 +267,17 @@ def check_text(root: Path, name: str, text: str, where: Path = None, new: bool =
         res['warnings'].append(f'loads.file not found: {data["loads"]["file"]}')
     if new and (where / res['file']).exists():
         res['warnings'].append(f'configs/{res["file"]} already exists: choose another name to save')
+    if cfg.get('mode') == 'block':
+        tb = Path(cfg['testbench'])
+        if not tb.exists():
+            res['warnings'].append(f'testbench not found: {data["testbench"]} (paths are relative to the config folder)')
+        elif '{NETLIST}' not in tb.read_text(errors='replace'):
+            res['warnings'].append('testbench has no {NETLIST} placeholder: every level would simulate the same netlist')
+        elif '.meas' not in tb.read_text(errors='replace').lower():
+            res['warnings'].append('testbench has no .measure lines: nothing to compare')
+        res.update(ok=True, info=dict(name=cfg['name'], events=['block'], trigger=f'block: {tb.name}', static='',
+                                      output_dir=_under(root, cfg['output_dir'])))
+        return res
     tr = cfg['trigger']
     res.update(ok=True, info=dict(name=cfg['name'], events=[e.name for e in events],
                                   trigger=f"{tr['pin']} {tr.get('edge', 'rise')} @ {tr.get('t', '1n')}",
@@ -219,11 +303,11 @@ def save_text(root: Path, name: str, text: str) -> dict:
     return res
 
 
-def levels_block(levels: dict, tol=None) -> str:
-    """the `levels:` section as YAML text (one line per level)"""
+def levels_block(levels: dict, tol=None, block: bool = False) -> str:
+    """the `levels:` section as YAML text (one line per level; block mode: its four levels only)"""
     from .. import config as C
     out = ['levels:                     # netlist: write it; sim: simulate it and compare with the full DSPF']
-    for k in C.LEVELS:
+    for k in (C.BLOCK_LEVELS if block else C.LEVELS):
         v = levels.get(k) or C.LEVEL_DEFAULTS[k]
         f = ([] if k in C.LOCKED_NETLIST else [f"netlist: {'true' if v.get('netlist') else 'false'}"]) + \
             [f"sim: {'true' if v.get('sim') else 'false'}"] + ([f'tol: {tol}'] if k == 'reduced' and tol else [])
@@ -245,7 +329,7 @@ def save_levels(root: Path, cfg_rel: str, levels: dict) -> dict:
     tol = ((raw.get('levels') or {}).get('reduced') or {}).get('tol') if isinstance(raw.get('levels'), dict) else None
     if tol is None:
         tol = (raw.get('reduce') or {}).get('tol')
-    block = levels_block(levels, tol if tol not in (None, [0.3], 0.3) else None)
+    block = levels_block(levels, tol if tol not in (None, [0.3], 0.3) else None, block=raw.get('mode') == 'block')
     lines = text.splitlines(keepends=True)
     start = next((i for i, ln in enumerate(lines) if _re.match(r'^levels\s*:', ln)), None)
     if start is None:
@@ -315,7 +399,8 @@ def stages(root: Path, cfg_rel: str) -> dict:
 
 def _schematic(root: Path, out: Path, event: str):
     """the reduced gate-level drawing of the run (first tol): {svg, page} project-relative, or None"""
-    evd = [out / event] if event else sorted(p for p in out.iterdir() if p.is_dir() and p.name != 'report')
+    evd = [out / event, out] if event else sorted(p for p in out.iterdir() if p.is_dir() and p.name != 'report')
+    # block mode: tol*/schematic sits in the run folder itself (no event folder)
     for d in evd:
         for sd in sorted(d.glob('tol*/schematic')):
             if (sd / 'top.svg').exists():
@@ -349,7 +434,7 @@ def _page_images(root: Path, page: Path) -> List[str]:
         r = rel(root, (page.parent / src).resolve())
         if r and r not in imgs:
             imgs.append(r)
-    order = ('insert_', 'detail_', 'segment_', 'polygon', 'overview')
+    order = ('waves_', 'insert_', 'detail_', 'segment_', 'polygon', 'overview')
     rank = lambda p: next((i for i, k in enumerate(order) if k in Path(p).name), len(order))
     return sorted(imgs, key=rank)[:4]
 
@@ -503,6 +588,14 @@ def name_sheet(root: Path, cfg_rel: str, stage: int, polygon: bool = True, max_r
     return out
 
 
+def _is_block(cfg_text: str) -> bool:
+    import yaml
+    try:
+        return (yaml.safe_load(cfg_text) or {}).get('mode') == 'block'
+    except Exception:
+        return False
+
+
 def prompt(root: Path, cfg_rel: str, kind: str, request: str, picks: List[dict], names: bool = True,
            polygon: bool = True, fix: Optional[dict] = None) -> dict:
     """the prompt text for an offline LLM: rules + the relevant guide part + facts of this project + the request.
@@ -510,18 +603,37 @@ def prompt(root: Path, cfg_rel: str, kind: str, request: str, picks: List[dict],
     g = _guide()
     rules = _section(g, '## Rules for the LLM', '---')
     cfg_text = (root / cfg_rel).read_text() if cfg_rel else ''
-    parts = ['You help write YAML input files for pexreduce, a tool that reduces post-layout RC of one event path.',
-             'Answer with ONE YAML file in a ```yaml block. ' + (
+    block = _is_block(cfg_text)
+    if block:                                            # block mode has no pi level
+        rules = rules.replace('--mode polygon|pi', '--mode polygon')
+    parts = [('You help write YAML input files for pexreduce in BLOCK mode: the tool reduces the post-layout RC of '
+              'the whole netlist and runs the user\'s own testbench (its stimulus and .measure lines are the user\'s '
+              'choice; never write or change it) on every level.' if block else
+              'You help write YAML input files for pexreduce, a tool that reduces post-layout RC of one event path.'),
+             ('First check the facts you need (the "Ask the user first" list below): if one is missing, answer only '
+              'with your questions. Otherwise answer' if kind == 'config' else 'Answer') +
+             ' with ONE YAML file in a ```yaml block. ' + (
                  'Its first lines are comments: `# file: <short_snake_case_name>` (a file name, e.g. stage3_m4_r1p3), '
                  '`# question: ...`, `# names: ...` (where each name came from). ' if kind == 'whatif' else
                  'Start it with a `# question:` comment; `name:` is the run name (letters, digits, _). ') +
+             'Then list your ASSUMPTIONS (only small ones: defaults, file names; never a missing fact from that '
+             'list). Do not write anything else.' if kind == 'config' else
              'Then list your ASSUMPTIONS (anything not given below). Do not write anything else.', '', rules]
     if kind == 'config':
-        parts += ['', _section(g, '### A1.', '### A2.'),
+        parts += ['', 'BEFORE the YAML: go through the "Ask the user first" list below. If the request and the example '
+                  'config do not give one of those facts, answer ONLY with your numbered questions (no YAML) and stop; '
+                  'write the YAML when the user has answered. Never fill a missing fact with a guess.']
+        parts += ['', _section(g, '### A5.', '### A6.') if block else _section(g, '### A1.', '### A2.'),
                   '', f'## Example run config to start from (configs/{Path(cfg_rel).name}; keep its layout and keys)',
                   '```yaml', cfg_text.rstrip(), '```']
     else:
-        parts += ['', _section(g, '### A2.', '### A4.')]
+        a2 = _section(g, '### A2.', '### A4.')
+        if block:                                        # the event-mode level list names pi: replace it by A6
+            lv = _section(a2, '**Levels**', '**Several cases')
+            a2 = a2.replace(lv, '').replace('report the delay change the tool prints', 'report the measure changes the tool prints') \
+                .replace('case, delay / slew change per output', 'case, change of every measure')
+            a2 += '\n\n' + _section(g, '### A6.', '\n---')
+        parts += ['', a2]
         st = stages(root, cfg_rel) if cfg_rel else dict(stages=[])
         if st.get('stages'):
             parts += ['', f'## Stages of this run (`explain --list`, config {cfg_rel}); copy names only from here',
@@ -532,7 +644,13 @@ def prompt(root: Path, cfg_rel: str, kind: str, request: str, picks: List[dict],
                              f"{' '.join(s.get('receivers') or [])[:80]} | {fmt(s.get('R'), 'ohm')} | {fmt(s.get('Rt'), 'ohm')} | "
                              f"{fmt(s.get('Cg'), 'fF')} | {fmt(s.get('Cc'), 'fF')} |")
         ins = sorted(p for p in (root / 'configs' / 'whatif').rglob('*') if p.suffix.lower() in ('.sp', '.cdl'))
-        parts += ['', '## Levels (`mode:`)',
+        if block:
+            parts += ['', '## Levels (`mode:`)',
+                      '`mode: polygon` (one R per layer shape; node names NET:123) or `mode: reduced` (a few R per net; '
+                      'nodes NET:drv, NET:t3, NET:<receiver instance>). Block mode has no pi level: never write '
+                      '`mode: pi`. `scale` by layer works on both levels.']
+        else:
+            parts += ['', '## Levels (`mode:`)',
                   '`mode: polygon` (one R per layer shape; node names NET:123), `mode: reduced` (a few R per net; '
                   'nodes NET:drv, NET:t3, NET:<receiver instance>) or `mode: pi` (the simplest: one C1 - R - C2 per '
                   'net). At the pi level the elements are R_<NET>_pi (driver to the path receiver), C_<NET>_drv_pi, '
@@ -573,7 +691,9 @@ def prompt(root: Path, cfg_rel: str, kind: str, request: str, picks: List[dict],
             body = [ln.rstrip() for ln in f.read_text(errors='replace').splitlines() if ln.strip()][:12]
             parts += ['', f'`{Path("..") / f.relative_to(root / "configs" / "whatif")}`:', '```', *body, '```']
         ex = change_files(root)
-        ex.sort(key=lambda f: (not related(f, cfg_rel), f['path'].startswith('configs/whatif/gui/'), f['path']))
+        isb = lambda f: 'block mode' in f['text'][:400].lower()      # a change file written for a block run
+        ex.sort(key=lambda f: (not related(f, cfg_rel), isb(f) != block, f['path'].startswith('configs/whatif/gui/'),
+                               f['path']))
         if ex:                                          # one written for this config first (its header names it)
             parts += ['', f'## Example change file ({ex[0]["path"]}); copy its style', '```yaml', ex[0]['text'].rstrip(), '```']
     if picks:

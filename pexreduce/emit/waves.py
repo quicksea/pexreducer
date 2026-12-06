@@ -185,7 +185,9 @@ def waterfall(wf, picked, ev, ports, stage_of: Dict[str, str], moves: List[tuple
          f'<text x="10" y="51" font-size="11" fill="{MUTE}">right: time after the trigger (+step from the input that '
          f'switched it) · bold with a bar = critical chain back from the slowest output</text>']
     span = x1 - x0
-    tick = next(s for s in (5e-12, 10e-12, 20e-12, 50e-12, 100e-12, 200e-12, 500e-12, 1e-9) if span / s <= 10)
+    tick = next((s for s in (5e-12, 10e-12, 20e-12, 50e-12, 100e-12, 200e-12, 500e-12, 1e-9, 2e-9, 5e-9, 10e-9,
+                             20e-9, 50e-9, 100e-9, 200e-9, 500e-9, 1e-6) if span / s <= 10), span / 10)
+    tlab = (lambda x: f'{x * 1e9:.3g} ns') if tick >= 1e-9 else (lambda x: f'{x * 1e12:.0f} ps')
     k = int((x0 - tc) / tick) - 1
     while True:
         x = tc + k * tick
@@ -196,7 +198,7 @@ def waterfall(wf, picked, ev, ports, stage_of: Dict[str, str], moves: List[tuple
             break
         o.append(f'<line x1="{X(x):.1f}" y1="{top - 6}" x2="{X(x):.1f}" y2="{H - 26}" stroke="{GRID}"/>')
         o.append(f'<text x="{X(x):.1f}" y="{H - 12}" font-size="10" fill="{MUTE}" text-anchor="middle">'
-                 f'{(x - tc) * 1e12:.0f} ps</text>')
+                 f'{tlab(x - tc)}</text>')
     for name, tm in moves:                               # input pins that move after the trigger
         if x0 <= tm <= x1:
             o.append(f'<line x1="{X(tm):.1f}" y1="{top - 10}" x2="{X(tm):.1f}" y2="{H - 26}" stroke="{RED}" '

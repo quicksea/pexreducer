@@ -18,6 +18,8 @@ from .ir import spice_value
 
 DEFAULTS = {
     'name': 'run',
+    'mode': 'event',                # event: one trigger edge, path cut + levels | block: whole netlist, user testbench
+    'testbench': None,              # block mode: the user's testbench ({NETLIST} = the netlist of each level)
     'input': {'format': 'xact-dspf', 'cdl': None, 'pdk_profile': None},
     'simulator': {'backend': 'spectre', 'path': None, 'includes': [], 'temp': 25,
                   'tran': {'maxstep': '2p', 'errpreset': 'conservative'}, 'jobs': 4},
@@ -27,6 +29,7 @@ DEFAULTS = {
     'loads': {'file': None, 'map': {}},
     'outputs': 'auto',
     'reduce': {'lossless': True, 'tol': [0.3], 'r_floor': 0,
+               'engine': 'memory',          # the whole DSPF in memory (the only engine in this release)
                'coupling': {'explicit_between_toggling': True, 'cross_instance_ground_below': '10a'},
                'loads': 'keep_gates'},
     'discovery': {'toggle': 0.5, 'settle': 0.1, 'settle_window': '200p', 'reuse': True},
@@ -175,6 +178,17 @@ def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
     if not isinstance(cfg['reduce']['tol'], list):
         cfg['reduce']['tol'] = [cfg['reduce']['tol']]
     cfg['levels'] = resolve_levels(raw, cfg, lv_over)
+    eng = cfg['reduce'].get('engine', 'memory')
+    if eng != 'memory':
+        raise ValueError(f"reduce.engine: only memory in this release, got {eng!r}")
+    if eng != 'memory' and cfg.get('mode', 'event') != 'block':
+        raise ValueError(f'reduce.engine: {eng} is for mode: block (event mode cuts one path out of the netlist)')
+    if eng == 'stream' and not cfg['reduce']['lossless']:
+        raise ValueError('reduce.engine: stream needs reduce.lossless: true')
+    if cfg.get('mode', 'event') == 'block':
+        return _block(cfg, raw, rel), []
+    if cfg.get('mode', 'event') != 'event':
+        raise ValueError(f"mode must be event or block, got {cfg.get('mode')!r}")
     cfg['static'] = expand_pins(cfg['static'])
     if not cfg['events']:
         cfg['events'] = [{'name': 'event', 'set': {}}]
@@ -236,6 +250,49 @@ def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
             name=str(e['name']), maxstep=str(sim['tran']['maxstep']), errpreset=str(sim['tran']['errpreset']),
             settle_window=spice_value(str(dis['settle_window'])), preamble=pre, init=init))
     return cfg, events
+
+
+BLOCK_LEVELS = ('dspf', 'polygon', 'reduced', 'cdl')
+
+
+def _block(cfg: dict, raw: dict, rel) -> dict:
+    """block mode: no event; every level is the whole netlist; the user's testbench is run on each level and its
+    .measure results are compared with the full DSPF."""
+    tb = cfg.get('testbench')
+    if not tb:
+        raise ValueError('mode: block needs testbench: (your testbench file; {NETLIST} marks the netlist include)')
+    cfg['testbench'] = rel(tb)
+    for k in ('pathcut', 'pi'):                          # path levels do not exist without an event
+        if raw.get('levels') and k in (raw.get('levels') or {}):
+            raise ValueError(f'levels.{k}: not available in block mode (no event, no path); use {", ".join(BLOCK_LEVELS)}')
+        cfg['levels'][k] = {'netlist': False, 'sim': False}
+    red = raw.get('reduce') or {}
+    if 'placement' not in (red.get('coupling') or {}):  # block mode: nobody knows which nets switch together
+        cfg['reduce']['coupling']['placement'] = 'auto'
+    sup = raw.get('supplies')
+    cfg['supplies'] = list(sup) if isinstance(sup, (list, dict)) else ([] if sup is None else [sup])
+    v = cfg['verify']
+    ab = v.get('abs') or {}
+    if not isinstance(ab, dict):
+        raise ValueError('verify.abs: a mapping {measure name: absolute tolerance}, e.g. {vglitch: 5m}')
+    v['abs'] = {str(k).lower(): spice_value(str(x)) for k, x in ab.items()}
+    ms = v.get('measures', 'all')
+    if ms != 'all' and not isinstance(ms, list):
+        raise ValueError("verify.measures: 'all' or a list of .measure names")
+    v['measures'] = ms if ms == 'all' else [str(m).lower() for m in ms]
+    ini = cfg.get('init') or {}
+    if ini:
+        if not isinstance(ini, dict):
+            raise ValueError('init: {instance: XDUT, mode: nodeset|ic, nets: {net: volts}}')
+        if ini.get('mode', 'nodeset') not in ('nodeset', 'ic'):
+            raise ValueError(f"init.mode must be nodeset or ic, got {ini.get('mode')!r}")
+        if ini.get('nets') and not ini.get('instance'):
+            raise ValueError('init.instance: the instance name of the block in your testbench, e.g. XDUT')
+        ini['nets'] = {str(k): spice_value(str(x)) for k, x in (ini.get('nets') or {}).items()}
+    sim = cfg['simulator']
+    a = sim.get('args') or []
+    sim['args'] = [str(x) for x in (a if isinstance(a, list) else str(a).split())]
+    return cfg
 
 
 def _preamble(d) -> Dict[str, list]:

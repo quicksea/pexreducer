@@ -8,6 +8,7 @@ Every line is placed by this code, so a drawing can never be mis-wired or refuse
     reduced netlist, the RC block (resistor symbol, R / C / Cc values);
   * receivers in the next column: one vertical trunk per net, in its own lane of the gap;
   * any other receiver (further away, same column, feedback) or a would-be overlap: a net-name label at the pin;
+    a driver stub with no wire leaving it ends in an off-sheet connector that names its receivers ("to XPH6.A ...");
   * tied inputs: a grey label (VDD / VSS / port name) at the pin.
 Hierarchy: index.html (top drawing, segment table, cell list) -> one transistor-level SVG per cell instance.
 Model (cells, levels, RC blocks) is shared with the canvas drawer (canvas_gate); canvas_cli is never imported.
@@ -58,7 +59,7 @@ def _geom(c):
     return w, h, pin
 
 
-def _draw_cell(c, x, y, el, href=None):
+def _draw_cell(c, x, y, el, href=None, disp=None):
     w, h, pin = _geom(c)
     shape = _shape(c)
     s = 'fill="#fff" stroke="#000" stroke-width="1.6"'
@@ -84,11 +85,12 @@ def _draw_cell(c, x, y, el, href=None):
         for p, (dx, dy) in pin.items():
             if dx == 0 and len(pin) > 2:
                 g.append(f'<text x="{x + 5}" y="{y + dy - 3}" font-size="8" fill="#666" {FONT}>{E(p)}</text>')
-    label = f'{c.name} {c.master.split("_")[0]}' + (' (load)' if c.role == 'load' else '')
+    label = f'{disp(c.name) if disp else c.name} {c.master.split("_")[0]}' + (' (load)' if c.role == 'load' else '')
     g.append(f'<text x="{x + w / 2}" y="{y + h + 14}" font-size="11" text-anchor="middle" {FONT}>{E(label)}</text>')
     body = ''.join(g)
     if href:
-        body = f'<a href="{E(href)}"><title>{E(c.name)}: open transistor level</title>{body}</a>'
+        tip = f'{c.name}: open its page ({c.block})' if getattr(c, 'block', '') else f'{c.name}: open transistor level'
+        body = f'<a href="{E(href)}"><title>{E(tip)}</title>{body}</a>'
     el.append(body)
     return w, h, pin
 
@@ -106,8 +108,10 @@ def stages(cells, trigger) -> Dict[str, int]:
 
 # ------------------------------------------------------------------ the top drawing
 def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Dict[str, int]] = None,
-            href=None, highlight=None) -> Tuple[str, dict]:
-    """highlight: {'cells': {name: note}, 'nets': {net: note}} -> red marks + notes (what-if / explain pages)"""
+            href=None, highlight=None, disp=None) -> Tuple[str, dict]:
+    """highlight: {'cells': {name: note}, 'nets': {net: note}} -> red marks + notes (what-if / explain pages);
+    disp: name shown for a net / cell / port (hierarchical pages: local names inside an instance)"""
+    D = disp or (lambda n: n)
     stage = stage or {}
     hl = highlight or {}
     hl_cells = {k.upper(): v for k, v in (hl.get('cells') or {}).items()}
@@ -156,9 +160,10 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
     # ---- y placement: barycenter, aligned to the driving pin when possible
     ypin: Dict[str, float] = {}
     y_in = 100.0
+    step = 24 if any(getattr(c, 'block', '') for c in cells.values()) else 60   # boxes: ports at the pin pitch
     for p in inputs:                                         # input ports: stacked; refined after cells
         ypin[p.upper()] = y_in
-        y_in += 60
+        y_in += step
     ypos_c = {}
     for col in sorted(cols):
         def bary(c):
@@ -171,6 +176,8 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
             ins, _ = _pins(c)
             if want < 1e8 and ins:                            # put the first driven input on its driver's y
                 first = next((p for p in ins if p in c.ins and c.ins[p] in ypin), None)
+                if first and getattr(c, 'block', ''):            # box: its first input on that driver's y
+                    want = ypin[c.ins[first]]
                 y = want - pin[first][1] if first else want - h / 2
             else:
                 y = bottom
@@ -196,7 +203,7 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
 
     def net_text(n):
         b = blocks.get(n)
-        top = n + (f' [s{stage[n]}]' if n in stage else '')
+        top = D(n) + (f' [s{stage[n]}]' if n in stage else '')
         bot = ''
         if b is not None and (b.r_path or b.c_near or b.c_far):
             bot = f'R {b.r_path:.0f}Ω  C {(b.c_near + b.c_far) * 1e15:.2f}f' + (f'  Cc {b.cc * 1e15:.2f}f' if b.cc else '')
@@ -210,8 +217,9 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
         stub[col] = max(stub[col], 0.6 * 11 * max(len(t), len(bt)) + 30)
     for c in cells.values():
         for p, n in list(c.ins.items()) + list(c.tied.items()):
-            lab[c.level] = max(lab[c.level], 0.6 * 10 * len(n) + 30)
-    lab[port_col] = max([lab[port_col]] + [0.6 * 10 * len(o) + 30 for o in outs_up])
+            lab[c.level] = max(lab[c.level], 0.6 * 10 * len(D(n)) + 30)
+    lab[port_col] = max([lab[port_col]] + [0.6 * 10 * len(D(o)) + 30 for o in outs_up.values()])
+    lab[0] = max([lab[0]] + [0.6 * 11 * len(D(p)) - 10 for p in inputs])     # input port names left of column 0
     lanes = defaultdict(list)                  # gap after column -> nets with a trunk
     trunk_rx = {}
     for n, d in drv.items():
@@ -235,8 +243,8 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
     for p in inputs:
         rx = [(pos[c.name][1] + geo[c.name][2][q][1]) for c, q in rcv.get(p.upper(), []) if c != 'port' and c.name in pos]
         y = min(rx) if rx else ypin[p.upper()]
-        while round(y) in used:
-            y += 30
+        while any(abs(y - u) < 20 for u in used):                # keep port names apart
+            y += step
         used.add(round(y))
         ypin[p.upper()] = y
     # ---- header
@@ -246,7 +254,7 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
     pinxy = {}
     for c in cells.values():
         x0, y0 = pos[c.name]
-        w, h, pin = _draw_cell(c, x0, y0, el, href(c) if href else None)
+        w, h, pin = _draw_cell(c, x0, y0, el, href(c) if href else None, D)
         for p, (dx, dy) in pin.items():
             pinxy[(c.name, p)] = (x0 + dx, y0 + dy)
         if c.name.upper() in hl_cells:
@@ -261,13 +269,13 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
                                           max([geo[c.name][0] + 8 for c in cols.get(port_lv[p.upper()], [])] or [16]))
         el.append(f'<path d="M{xp - 28},{y - 7} L{xp - 8},{y - 7} L{xp},{y} L{xp - 8},{y + 7} L{xp - 28},{y + 7} Z" '
                   f'fill="#eef" stroke="#000" stroke-width="1.2"/>')
-        text(xp - 32, y + 4, p, 11, 'end', weight='bold')
+        text(xp - 32, y + 4, D(p), 11, 'end', weight='bold')
         pinxy[('port', p.upper())] = (xp, y)
     # ---- nets
     horiz: List[Tuple[float, float, float, str]] = []         # (y, x1, x2, net) for collinear-overlap checks
     def label_at(x, y, n, color='#000', tied=False):
         line([(x - 22, y), (x, y)], '#888' if tied else '#000', 1.2)
-        text(x - 25, y + 4, n, 10, 'end', color)
+        text(x - 25, y + 4, D(n), 10, 'end', color)
     lane_of = {}
     for col, ns in lanes.items():
         ns.sort(key=lambda n: _ydrv(n, drv, pinxy))
@@ -320,6 +328,7 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
                 segs = ys.count(yy) + (yy > min(ys)) + (yy < max(ys))
                 if segs >= 3:
                     dot(xl, yy)
+        far = []                                           # receivers reached by a name label only
         for r in rcv.get(n, []):
             key = id(r) if r[0] != 'port' else ('port', r[1])
             if key in done:
@@ -327,9 +336,19 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
             if r[0] == 'port':                             # output port far away: port symbol + label
                 py = _port_y(r[1], n, yd)
                 label_at(colx[port_col], py, n)
+                far.append(D(r[1]))
             else:
                 px, py = pinxy[(r[0].name, r[1])]
                 label_at(px, py, n)
+                far.append(f'{D(r[0].name)}.{r[1]}')
+        if far and n not in trunk_rx:
+            # no wire leaves this stub: end it with an off-sheet connector naming where the net goes, so it never
+            # reads as floating (the receivers carry the net name at their pins)
+            el.append(f'<path d="M{x_se:.1f},{yd - 5:.1f} L{x_se + 8:.1f},{yd - 5:.1f} L{x_se + 13:.1f},{yd:.1f} '
+                      f'L{x_se + 8:.1f},{yd + 5:.1f} L{x_se:.1f},{yd + 5:.1f} Z" fill="#fff" stroke="#000" '
+                      f'stroke-width="1.2"/>')
+            dest = ' '.join(far[:2]) + (f' +{len(far) - 2}' if len(far) > 2 else '')
+            text(x_se + 16, yd + 3, f'to {dest}', 9, color='#555')
         if n in trunk_rx or rcv.get(n):
             pass
         elif d[0] == 'cell':                              # unused output: open stub with its name
@@ -341,7 +360,7 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
         xp = colx[port_col]
         el.append(f'<path d="M{xp},{yd - 7} L{xp + 20},{yd - 7} L{xp + 28},{yd} L{xp + 20},{yd + 7} L{xp},{yd + 7} Z" '
                   f'fill="#efe" stroke="#000" stroke-width="1.2"/>')
-        text(xp + 32, yd + 4, o, 11, weight='bold')
+        text(xp + 32, yd + 4, D(o), 11, weight='bold')
     # tied inputs
     for c in cells.values():
         for p, tgt in c.tied.items():
@@ -484,13 +503,173 @@ that net" (used for long, backward or crowded connections). [sK] = stage K of th
     return rep
 
 
+def _local_names(prefix: str, netmap: Dict[str, str]):
+    """display names inside an instance: local names (prefix stripped); a port net shows 'PIN (net)'"""
+    port_name = {}
+    for pn, net in netmap.items():
+        port_name.setdefault(net.upper(), pn)
+    P = prefix.upper()
+
+    def disp(n):
+        u = n.upper()
+        if u in port_name and port_name[u] != u:
+            return f'{port_name[u]} ({n})'
+        return n[len(prefix):] if prefix and u.startswith(P) else n
+    return disp
+
+
+def _write_hier(out_dir, cdl, leaf, blocks, inputs, outputs, title, stage, per='instance', segments=None,
+                notes=()) -> dict:
+    """hierarchical drawings, one page per level of the CDL hierarchy (same engine as the flat drawing):
+    per='instance' (reduced netlist: each instance has its own parasitics): index.html = the top subckt's
+    instances (blocks as boxes, RC on the top-level nets), inst_<path>.html for every block instance;
+    per='definition' (pre-layout: instances of a subckt are identical): index.html = the top subckt,
+    sub_<subckt>.html once per block subckt. A box links to its page; every page links back to its parent."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for f in list(out.glob('inst_*.html')) + list(out.glob('sub_*.html')) + list(out.glob('inst_*.svg')) + \
+            list(out.glob('sub_*.svg')):
+        f.unlink()                                       # pages of an earlier run
+    memo: Dict[str, Dict[str, str]] = {}
+    pages, issues, ncell, warns_all = [], [], 0, []
+    page_of = (lambda c: f'inst_{_safe(c.name)}.html') if per == 'instance' else (lambda c: f'sub_{_safe(c.block)}.html')
+
+    def one(master, prefix, netmap, ins, outs, fname, crumbs):
+        nonlocal ncell
+        cells, warns = M.level_cells(cdl, master, prefix, netmap, leaf if per == 'instance' else None)
+        warns_all.extend(warns)
+        M.levels_bfs(cells, ins)
+        disp = _local_names(prefix, netmap)
+        head = [title[0] if not prefix and per == 'instance' else
+                (f'{prefix.rstrip("/")} ({master})' if per == 'instance' else f'subckt {master}'),
+                f'{len(cells)} instances on this level: ' + ', '.join(x for x in (
+                    f'{sum(1 for c in cells.values() if c.block)} blocks (boxes: click to open)'
+                    if any(c.block for c in cells.values()) else '',
+                    f'{sum(1 for c in cells.values() if not c.block)} cells'
+                    if any(not c.block for c in cells.values()) else '') if x)]
+        _PORT_Y.clear()
+        svg, rep = top_svg(cells, blocks if per == 'instance' else {}, ins, outs, head, stage if per == 'instance' else {},
+                           href=lambda c: page_of(c) if c.block else None, disp=disp)
+        stem = 'top' if fname == 'index.html' else fname[:-5]
+        (out / f'{stem}.svg').write_text(svg)
+        nav = ' / '.join(f'<a href="{E(f)}">{E(t)}</a>' for t, f in crumbs)
+        issues.extend(rep['issues'])
+        ncell += sum(1 for c in cells.values() if not c.block)
+        pages.append((fname, head[0], len(cells)))
+        return cells, svg, nav, rep, head
+
+    def walk(master, prefix, netmap, ins, outs, fname, crumbs, depth=0):
+        cells, svg, nav, rep, head = one(master, prefix, netmap, ins, outs, fname, crumbs)
+        body.setdefault(fname, (svg, nav, rep, head))
+        for c in sorted(cells.values(), key=lambda c: c.name):
+            if not c.block or depth > 30:
+                continue
+            f = page_of(c)
+            if per == 'definition' and any(f == x[0] for x in pages):
+                continue
+            d = M.block_ports(cdl, c.block, memo)
+            pins = cdl.masters.get(c.block, [])
+            if per == 'instance':
+                nm = {p.upper(): (c.outs.get(p) or c.ins.get(p)) for p in pins if (c.outs.get(p) or c.ins.get(p))}
+                nm.update({p.upper(): p.upper() for p in pins if p.upper() in M.SUP})
+                cins = [c.ins[p] for p in pins if d.get(p) == 'in' and p in c.ins]
+                couts = [c.outs[p] for p in pins if d.get(p) == 'out' and p in c.outs]
+                walk(c.block, c.name + '/', nm, cins, couts, f, crumbs + [(c.name.rsplit('/', 1)[-1], f)], depth + 1)
+            else:
+                walk(c.block, '', {}, [p for p in pins if d.get(p) == 'in'], [p for p in pins if d.get(p) == 'out'],
+                     f, crumbs + [(c.block, f)], depth + 1)
+    body: Dict[str, tuple] = {}
+    walk(cdl.top, '', {}, list(inputs), list(outputs), 'index.html', [(cdl.top, 'index.html')])
+    css = ("body{font-family:sans-serif;margin:16px} table{border-collapse:collapse;font-size:13px} "
+           "td,th{border:1px solid #ccc;padding:3px 8px;text-align:left} .svg{overflow:auto;border:1px solid #ddd} "
+           "code{font-size:12px}")
+    toc = ('<h2>Pages (CDL hierarchy)</h2><p>' + ' · '.join(
+        f'<a href="{E(f)}">{E(t)}</a> ({n})' for f, t, n in pages) + '</p>') if len(pages) > 1 else ''
+    rows = ''
+    if segments:
+        rows = ('<h2>Stages</h2><table><tr><th>stage</th><th>segment id</th><th>R (Ω)</th><th>C (fF)</th>'
+                '<th>Cc (fF)</th></tr>' + ''.join(
+                    f'<tr><td>{x["stage"]}</td><td><code>{E(x["id"])}</code></td><td>{x["r"]:.0f}</td>'
+                    f'<td>{x["c"]:.3f}</td><td>{x["cc"]:.3f}</td></tr>' for x in segments[:2000]) + '</table>'
+                + (f'<p>{len(segments) - 2000} more stages not listed.</p>' if len(segments) > 2000 else ''))
+    what = ('reduced netlist, one page per instance (each instance has its own parasitics)' if per == 'instance'
+            else 'pre-layout CDL, one page per subckt (its instances are identical)')
+    for fname, (svg, nav, rep, head) in body.items():
+        top = fname == 'index.html'
+        page = f"""<!doctype html><html><head><meta charset="utf-8"><title>{E(head[0][:80])}</title>
+<style>{css}</style></head><body>
+<p style="font-size:13px">{nav}</p>
+<h1 style="font-size:18px">{E(head[0])}</h1>
+{''.join(f'<p style="margin:2px 0;color:#444">{E(t)}</p>' for t in (title[1:] if top else []) + head[1:])}
+{''.join(f'<p style="margin:2px 0;color:#444">{E(t)}</p>' for t in (notes if top else []))}
+<p style="color:#666;font-size:12px">Hierarchical drawing: {E(what)}. A box is a block of the CDL hierarchy: click
+it to open its page. Inside an instance, names are local (the instance path is in the title); a port shows its pin
+and the net it connects to. Net labels at a pin mean "connected to that net"; a stub ending in ▷ names where the net
+goes. Drawing check: {len(rep['issues'])} overlap(s) on this page.</p>
+<div class="svg">{svg}</div>{toc if top else ''}{rows if top else ''}</body></html>
+"""
+        (out / fname).write_text(page)
+    res = dict(index=str(out / 'index.html'), top=str(out / 'top.svg'), cells=ncell, issues=issues,
+               cell_pages=0, pages=len(pages), warnings=warns_all)
+    (out / 'report.json').write_text(json.dumps(dict(issues=issues, cells=ncell, cell_pages=0, pages=len(pages),
+                                                     hierarchical=per), indent=1))
+    return res
+
+
+def _sources(event):
+    """the level-0 pins: the trigger pin (event mode), or every input port (block mode: event.sources)"""
+    src = getattr(event, 'sources', None)
+    return list(src) if src else [event.trigger_pin]
+
+
+def _overview_hier(cells, blocks, cdl, inputs, outputs, title, stage, highlight) -> str:
+    """hierarchical CDL: the overview is the level that contains everything highlighted (the deepest block instance
+    common to the highlighted cells / nets), drawn like its schematic page; a highlight deeper than that level
+    marks the box that contains it"""
+    hl = highlight or {}
+    items = list((hl.get('cells') or {}).keys()) + list((hl.get('nets') or {}).keys())
+    parts = [i.upper().split('/')[:-1] for i in items]
+    common = []
+    for comp in zip(*parts) if parts else ():
+        if len(set(comp)) != 1:
+            break
+        common.append(comp[0])
+    while common and '/'.join(common) not in cdl.blocks:
+        common.pop()
+    path = '/'.join(common)
+    view = M.instance_view(cdl, path) if path else (cdl.top, '', {}, list(inputs), list(outputs))
+    master, prefix, netmap, ins, outs = view
+    lv, _ = M.level_cells(cdl, master, prefix, netmap, cells)
+    M.levels_bfs(lv, ins)
+    up = {k.upper(): k for k in lv}
+    hcells = {}
+    for name, note in (hl.get('cells') or {}).items():          # deeper cells -> the box that holds them
+        u = name.upper()
+        if u in up:
+            hcells[up[u]] = note
+            continue
+        rest = u[len(prefix):] if u.startswith(prefix.upper()) else u
+        box = up.get((prefix + rest.split('/')[0]).upper())
+        if box:
+            hcells[box] = ((hcells.get(box) + '; ') if hcells.get(box) else '') + f'{name.rsplit("/", 1)[-1]}: {note}'
+    hl2 = dict(hl, cells=hcells)
+    head = list(title) + ([f'shown: instance {path} ({master}); the full drawing has one page per instance']
+                          if path else [])
+    _PORT_Y.clear()
+    svg, _ = top_svg(lv, blocks, ins, outs, head, stage, highlight=hl2, disp=_local_names(prefix, netmap))
+    return svg
+
+
 def overview_svg(red, sel, event, cdl, toggling, title, path, highlight=None) -> str:
     """the reduced gate-level schematic of the event path (one SVG) with highlighted nets / cells: the common
     map for explain and whatif pages at both levels"""
     cells, blocks, warns = M.collect(red, sel, event, cdl, toggling)
-    M.levels(cells, event.trigger_pin)
-    stage = stages(cells, event.trigger_pin)
-    svg, rep = top_svg(cells, blocks, [event.trigger_pin], sel.outputs, title, stage, highlight=highlight)
+    (M.levels_bfs if getattr(event, 'sources', None) else M.levels)(cells, _sources(event))
+    stage = stages(cells, None if getattr(event, 'sources', None) else event.trigger_pin)
+    if cdl is not None and getattr(cdl, 'blocks', None) and getattr(event, 'sources', None):
+        svg = _overview_hier(cells, blocks, cdl, _sources(event), sel.outputs, title, stage, highlight)
+    else:
+        svg, rep = top_svg(cells, blocks, _sources(event), sel.outputs, title, stage, highlight=highlight)
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(svg)
@@ -500,8 +679,8 @@ def overview_svg(red, sel, event, cdl, toggling, title, path, highlight=None) ->
 def draw_reduced(red, sel, event, cdl, toggling, title, out_dir, level='gate', segments=None) -> dict:
     """reduced netlist of one event: gate level with RC blocks and stage tags (+ transistor level per cell)."""
     cells, blocks, warns = M.collect(red, sel, event, cdl, toggling)
-    M.levels(cells, event.trigger_pin)
-    stage = stages(cells, event.trigger_pin)
+    (M.levels_bfs if getattr(event, 'sources', None) else M.levels)(cells, _sources(event))
+    stage = stages(cells, None if getattr(event, 'sources', None) else event.trigger_pin)
     specs = {}
     if level == 'transistor':
         from .readable import _inst, _owner
@@ -526,7 +705,8 @@ def draw_reduced(red, sel, event, cdl, toggling, title, out_dir, level='gate', s
             for p_, n_ in c.ins.items():
                 rx[n_].append(f'{c.name}.{p_}')
         drvs = {n_: f'{c.name}.{p_}' for c in cells.values() for p_, n_ in c.outs.items()}
-        drvs[event.trigger_pin.upper()] = event.trigger_pin
+        for p_ in _sources(event):
+            drvs[p_.upper()] = p_
         outs_up = {o.upper(): o for o in sel.outputs}
         segments = []
         for n_, k in sorted(stage.items(), key=lambda kv: kv[1]):
@@ -535,7 +715,14 @@ def draw_reduced(red, sel, event, cdl, toggling, title, out_dir, level='gate', s
             segments.append(dict(stage=k, id=f"{n_}:{drvs.get(n_, '?')}->{r_[0] if r_ else '?'}",
                                  r=b.r_path if b else 0, c=(b.c_near + b.c_far) * 1e15 if b else 0,
                                  cc=b.cc * 1e15 if b else 0))
-    rep = _write(out_dir, cells, blocks, [event.trigger_pin], sel.outputs, title, stage, specs, segments,
+    if cdl is not None and getattr(cdl, 'blocks', None) and getattr(event, 'sources', None):
+        # block mode, hierarchical CDL: one page per instance of the hierarchy (a flat page of every cell of a large
+        # block is unreadable; the instances keep their own parasitics)
+        rep = _write_hier(out_dir, cdl, cells, blocks, _sources(event), sel.outputs, title, stage, 'instance',
+                          segments, notes=[f'warning: {w}' for w in warns])
+        rep['warnings'] = warns + rep.get('warnings', [])
+        return rep
+    rep = _write(out_dir, cells, blocks, _sources(event), sel.outputs, title, stage, specs, segments,
                  notes=[f'warning: {w}' for w in warns])
     rep['warnings'] = warns
     return rep
@@ -545,6 +732,16 @@ def draw_cdl(cdl_path, top: str, out_dir, trigger=None, static=None, level='gate
     """pre-layout CDL: gate level (+ transistor level per cell from the library subckts)."""
     from ..adapters import cdl as CDL
     info = CDL.read(cdl_path, top)
+    if info.blocks:                                     # hierarchical CDL: one page per subckt definition
+        d = M.block_ports(info, info.top)
+        ports = info.masters.get(info.top, [])
+        inputs = [q for q in ports if d.get(q) == 'in']
+        outputs = [q for q in ports if d.get(q) == 'out']
+        title = [f'{top}: pre-layout schematic from {Path(cdl_path).name} ({len(info.inst_master)} cells in '
+                 f'{len(info.blocks)} block instances)', f'inputs: {" ".join(inputs)}   outputs: {" ".join(outputs)}']
+        rep = _write_hier(out_dir, info, None, {}, inputs, outputs, title, {}, 'definition')
+        rep.update(inputs=inputs, outputs=outputs)
+        return rep
     cells, inputs, outputs, warns = M.from_cdl(info, top, static)
     if trigger:
         inputs = [p for p in inputs if p.upper() == trigger.upper()] + [p for p in inputs if p.upper() != trigger.upper()]

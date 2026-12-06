@@ -6,7 +6,7 @@ The IR is format-neutral: adapters (xACT DSPF now; StarRC SPF / HSPICE later) fi
 emitters write it back out. Node names are strings; each node belongs to at most one net.
 """
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
 import re
 
@@ -26,7 +26,20 @@ def spice_value(text: str) -> float:
     return v
 
 
-@dataclass
+def _slotted(cls):
+    """@dataclass with __slots__ (Python 3.8 has no dataclass(slots=True)): no per-object __dict__, which is
+    ~144 bytes of every element of a netlist with millions of them. Fields only: no other attributes can be set."""
+    cls = dataclass(cls)
+    names = tuple(f.name for f in fields(cls))
+    d = {k: v for k, v in cls.__dict__.items() if k not in names and k not in ('__dict__', '__weakref__')}
+    d['__slots__'] = names
+    # pickle / deepcopy as (class, field values): without it pickle builds and memoizes a state dict per object
+    # (the saved explain state of a 25 MB DSPF took 490 MB extra to write; with this 300 MB, and a smaller file)
+    d['__reduce__'] = lambda self: (self.__class__, tuple(getattr(self, n) for n in names))
+    return type(cls)(cls.__name__, cls.__bases__, d)
+
+
+@_slotted
 class Res:
     name: str
     n1: str
@@ -36,7 +49,7 @@ class Res:
     meta: Dict[str, str] = field(default_factory=dict)   # $-attributes (bbox, w, l, ...)
 
 
-@dataclass
+@_slotted
 class Cap:
     name: str
     n1: str
@@ -47,7 +60,7 @@ class Cap:
     coupling: bool = False       # True: n1 and n2 are both signal nodes
 
 
-@dataclass
+@_slotted
 class Device:
     name: str
     kind: str                    # 'M' (MOSFET); room for 'X' subckt devices later
@@ -57,7 +70,7 @@ class Device:
     meta: Dict[str, object] = field(default_factory=dict)   # e.g. {'tied': {'g': 'SEL10'}}
 
 
-@dataclass
+@_slotted
 class Node:
     name: str
     net: str
@@ -67,7 +80,7 @@ class Node:
     term: Optional[str] = None   # devterm: g/d/s/b
 
 
-@dataclass
+@_slotted
 class Net:
     name: str
     total_c: float = 0.0         # as reported by the extractor (F)
@@ -87,6 +100,24 @@ class Circuit:
     header: List[str] = field(default_factory=list)   # informational comments
     lines: Dict[str, int] = field(default_factory=dict)   # element name -> line number in the source file
     prov: Dict[str, list] = field(default_factory=dict)   # polygon level: element -> [(original name, weight)]
+
+    # ---------------------------------------------------------------- copies
+    def shell(self) -> 'Circuit':
+        """a copy for a transform that REPLACES res / caps / nodes (they are shared until replaced: never mutate
+        them in place) and may change devices' fields and nets' node lists (those are copied). Much cheaper than
+        copy.deepcopy on a large netlist (no copy of every element, no deepcopy memo)."""
+        import copy as _copy
+        out = _copy.copy(self)
+        out.ports = list(self.ports)
+        out.nets = {k: Net(v.name, v.total_c, list(v.nodes)) for k, v in self.nets.items()}
+        out.nodes = dict(self.nodes)
+        out.res = list(self.res)
+        out.caps = list(self.caps)
+        out.devices = _copy.deepcopy(self.devices)
+        out.header = list(self.header)
+        out.lines = dict(self.lines)
+        out.prov = dict(self.prov)
+        return out
 
     # ---------------------------------------------------------------- queries
     def net_of(self, node: str) -> Optional[str]:

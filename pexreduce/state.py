@@ -14,7 +14,8 @@ import os
 import pickle
 from pathlib import Path
 
-_SRC = ['ir.py', 'path.py', 'init.py', 'config.py', 'event.py', 'transform.py', 'pdk.py', 'reduce', 'adapters', 'sim']
+_SRC = ['ir.py', 'path.py', 'init.py', 'config.py', 'event.py', 'transform.py', 'pdk.py', 'stream.py', 'reduce',
+        'adapters', 'sim']
 
 
 def _src_hash() -> str:
@@ -44,12 +45,49 @@ def path(cfg: dict, event_name: str, tol) -> Path:
     return Path(cfg['output_dir']) / event_name / 'state' / f'tol{float(tol)}.pkl'
 
 
+_CHUNK = 1000
+
+
+def _big(x) -> bool:
+    return type(x) in (list, dict) and len(x) > _CHUNK
+
+
+def _dump(x, f) -> None:
+    """one independent pickle per record: pickle's memo (an entry per object written, GBs for the 8x8 MAC array
+    report) never holds more than one record. A plain list / dict that is long or holds a long one is written as
+    ('L', n) / ('D', n) and its items one by one; anything else as ('O', x)."""
+    if type(x) is list and len(x) > _CHUNK:
+        pickle.dump(('L', len(x)), f, protocol=pickle.HIGHEST_PROTOCOL)
+        for v in x:
+            _dump(v, f)
+    elif type(x) is dict and (len(x) > _CHUNK or any(_big(v) for v in x.values())):
+        pickle.dump(('D', len(x)), f, protocol=pickle.HIGHEST_PROTOCOL)
+        for k, v in x.items():
+            pickle.dump(('O', k), f, protocol=pickle.HIGHEST_PROTOCOL)
+            _dump(v, f)
+    else:
+        pickle.dump(('O', x), f, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _load(f):
+    kind, v = pickle.load(f)
+    if kind == 'L':
+        return [_load(f) for _ in range(v)]
+    if kind == 'D':
+        d = {}
+        for _ in range(v):
+            k = _load(f)
+            d[k] = _load(f)
+        return d
+    return v
+
+
 def save(cfg, event_name, tol, **obj) -> Path:
     p = path(cfg, event_name, tol)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix('.tmp')
     with open(tmp, 'wb') as f:
-        pickle.dump(dict(key=key(cfg, event_name, tol), **obj), f, protocol=pickle.HIGHEST_PROTOCOL)
+        _dump(dict(key=key(cfg, event_name, tol), **obj), f)
     os.replace(tmp, p)
     return p
 
@@ -60,7 +98,7 @@ def load(cfg, event_name, tol):
         return None
     try:
         with open(p, 'rb') as f:
-            d = pickle.load(f)
+            d = _load(f)
     except Exception:
         return None
     return d if d.get('key') == key(cfg, event_name, tol) else None

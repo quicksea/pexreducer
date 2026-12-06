@@ -45,25 +45,39 @@ def _len(r: Res) -> float:
     return max(b[2] - b[0], b[3] - b[1])
 
 
+_RAW_BBOX = ('llx', 'lly', 'urx', 'ury')
+
+
+def _pkey(a: str, b: str, coupling: bool) -> tuple:
+    """key of a node pair (order-free) + kind: one flat tuple (a nested sorted tuple per cap costs twice the memory)"""
+    return (a, b, coupling) if a <= b else (b, a, coupling)
+
+
 def build(cut: Circuit) -> Circuit:
-    out = copy.deepcopy(cut)
+    out = cut.shell()
+    out.res = [Res(r.name, r.n1, r.n2, r.value, r.layer, r.meta) for r in cut.res]   # r.meta is replaced below
+    out.caps = [Cap(c.name, c.n1, c.n2, c.value, c.layers, c.xy, c.coupling) for c in cut.caps]  # edited in place
     anchors = set(out.ports) | {out.ground}
     for d in out.devices:
         anchors.update(d.terms.values())
     rid = 0
     res: Dict[int, Res] = {}
     for r in out.res:
-        r.meta = dict(r.meta)
-        r.meta['bbox'] = _bbox(r)
+        bb = _bbox(r)
+        r.meta = {k: v for k, v in r.meta.items() if k not in _RAW_BBOX}     # the bbox tuple replaces llx..ury
+        r.meta['bbox'] = bb
         r.meta['parts'] = [(r.name, r.value)]           # (original, power share)
         r.meta['run'] = _len(r)
         res[rid] = r
         rid += 1
     caps: Dict[int, Cap] = {}
-    cprov: Dict[int, List] = {}
+    # cap -> {original cap: weight}; only for caps that were moved or merged (absent = {its name: its value}: most
+    # caps are never touched, and a dict per cap is the largest part of this step's memory on a big netlist)
+    cprov: Dict[int, Dict[str, float]] = {}
+    pair: Dict[tuple, int] = {}                      # (node, node, coupling) -> cap: parallel caps are one cap
     for i, c in enumerate(out.caps):
         caps[i] = c
-        cprov[i] = [(c.name, c.value)]
+        pair.setdefault(_pkey(c.n1, c.n2, c.coupling), i)
     cid = len(caps)
     adj = defaultdict(set)
     for i, r in res.items():
@@ -80,18 +94,30 @@ def build(cut: Circuit) -> Circuit:
         nonlocal cid
         for i in list(capat.pop(n, ())):
             c = caps.pop(i)
-            pv = cprov.pop(i)
+            pv = cprov.pop(i, None) or {c.name: c.value}
             for x in (c.n1, c.n2):
                 if x != n and x in capat:
                     capat[x].discard(i)
+            pair.pop(_pkey(c.n1, c.n2, c.coupling), None)
             for node, f in ((a, fa), (b, 1 - fa)):
                 if f <= 1e-12:
                     continue
                 n1, n2 = (node, c.n2) if c.n1 == n else (c.n1, node)
                 if c.coupling and n1 == n2:               # both sides on the same node: drop (shorted)
                     continue
+                key = _pkey(n1, n2, c.coupling)
+                j = pair.get(key)
+                if j is not None and j in caps:            # parallel to an existing cap: add to it (memory stays flat)
+                    pj = cprov.get(j)
+                    if pj is None:                         # its provenance before its value changes
+                        pj = cprov[j] = {caps[j].name: caps[j].value}
+                    caps[j].value += c.value * f
+                    for o, w in pv.items():
+                        pj[o] = pj.get(o, 0.0) + w * f
+                    continue
                 caps[cid] = Cap(c.name, n1, n2, c.value * f, c.layers, c.xy, c.coupling)
-                cprov[cid] = [(o, w * f) for o, w in pv]
+                cprov[cid] = {o: w * f for o, w in pv.items()}
+                pair[key] = cid
                 capat[n1].add(cid)
                 if c.coupling:
                     capat[n2].add(cid)
@@ -177,13 +203,15 @@ def build(cut: Circuit) -> Circuit:
     merged: Dict[tuple, Cap] = {}
     mprov: Dict[tuple, list] = {}
     for i, c in caps.items():
-        key = (tuple(sorted((c.n1, c.n2))), c.coupling)
+        key = _pkey(c.n1, c.n2, c.coupling)
+        pv = cprov.get(i)
+        own = list(pv.items()) if pv is not None else [(c.name, c.value)]
         if key in merged:
             merged[key].value += c.value
-            mprov[key] += cprov[i]
+            mprov[key] += own
         else:
-            merged[key] = Cap(c.name, c.n1, c.n2, c.value, c.layers, c.xy, c.coupling)
-            mprov[key] = list(cprov[i])
+            merged[key] = c                       # this step's own copy (made above): no second copy
+            mprov[key] = own
     out.caps = []
     for k, (key, c) in enumerate(merged.items()):
         c.name = f'Cc_{k}' if c.coupling else f'Cg_{k}'

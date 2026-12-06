@@ -256,8 +256,8 @@ def _add_node(ckt, name, like):
 
 
 # ------------------------------------------------------------------ full DSPF
-def full_text(lines: List[str], ckt, inserts: List[dict], cinfo=None, base_dir='.') -> List[str]:
-    """add the inserts to the full DSPF text (DSPF node / element names only)"""
+def full_edits(ckt, inserts: List[dict], cinfo=None, base_dir='.'):
+    """the inserts as edits of the full DSPF text -> (moved: element -> its new (n1, n2), lines to add before .ENDS)"""
     import copy
     work = copy.deepcopy(ckt)
     before = {e.name: (e.n1, e.n2) for e in list(work.res) + list(work.caps)}
@@ -265,6 +265,17 @@ def full_text(lines: List[str], ckt, inserts: List[dict], cinfo=None, base_dir='
     apply(work, inserts, cinfo, base_dir)
     moved = {e.name: (e.n1, e.n2) for e in list(work.res) + list(work.caps)
              if e.name in before and before[e.name] != (e.n1, e.n2)}
+    add = [f'* whatif inserts']
+    for e in work.res[nres:]:
+        add.append(f'{e.name} {e.n1} {e.n2} {e.value:.6g}')
+    for c in work.caps[ncap:]:
+        add.append(f'{c.name} {c.n1} {c.n2} {c.value:.6g}')
+    return moved, add
+
+
+def full_text(lines: List[str], ckt, inserts: List[dict], cinfo=None, base_dir='.') -> List[str]:
+    """add the inserts to the full DSPF text (DSPF node / element names only)"""
+    moved, add = full_edits(ckt, inserts, cinfo, base_dir)
     out = list(lines)
     for i, ln in enumerate(out):                                 # series: element ends moved to the new node
         tok = ln.split()
@@ -274,11 +285,6 @@ def full_text(lines: List[str], ckt, inserts: List[dict], cinfo=None, base_dir='
             out[i] = ' '.join(tok)
     if moved:
         raise SystemExit(f'--full insert: element line(s) not found in the DSPF: {", ".join(moved)}')
-    add = [f'* whatif inserts']
-    for e in work.res[nres:]:
-        add.append(f'{e.name} {e.n1} {e.n2} {e.value:.6g}')
-    for c in work.caps[ncap:]:
-        add.append(f'{c.name} {c.n1} {c.n2} {c.value:.6g}')
     ends = max((i for i, ln in enumerate(out) if re.match(r'(?i)^\s*\.ends', ln)), default=None)
     if ends is None:
         raise SystemExit('--full insert: no .ENDS in the DSPF')

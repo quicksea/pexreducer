@@ -7,6 +7,7 @@ Exit code: 0 if every verified metric is within verify.target, verify.fail_exit_
 """
 from __future__ import annotations
 import csv
+from collections import defaultdict
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -148,6 +149,9 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
     if verify is False:                                  # --no-verify: same as --sim none
         for k in cfg['levels']:
             cfg['levels'][k]['sim'] = False
+    if cfg.get('mode') == 'block':                       # whole netlist + the user's testbench (block.py)
+        from . import block
+        return block.main(cfg, log=log)
     LV = cfg['levels']
     cfg['verify']['enable'] = LV['dspf']['sim']
     B.reader(cfg['input']['format'])                     # refuses an unknown format before any work
@@ -247,7 +251,8 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
             rep = []
             red = netblock.compact(cut, sel.path_devices, tog, tol=tol, report=rep,
                                    r_floor=float(cfg['reduce']['r_floor']),
-                                   keep_cc=bool(cfg['reduce']['coupling']['explicit_between_toggling']))
+                                   keep_cc=bool(cfg['reduce']['coupling']['explicit_between_toggling']),
+                                   **netblock.limits(cfg, ev.supplies))
             stem = f'{ev.name}_tol{tol}'
             files = {}
             nmap: dict = {}
@@ -463,13 +468,25 @@ def _stage_table(red, sel, ev, cinfo, tog) -> List[dict]:
             seen.add(n); h += rval[n]; n = parent[n]
         return h
 
+    # per net, in one pass each (was one scan of the whole netlist per stage: quadratic in block mode)
+    key = lambda n: (red.net_of(n) or n).upper()
+    rs_of, cg_of, cc_of, nodes_of = defaultdict(list), defaultdict(float), defaultdict(float), defaultdict(list)
+    for r in red.res:
+        rs_of[key(r.n1)].append(r.value)
+    for c in red.caps:
+        if not c.coupling:
+            cg_of[key(c.n1)] += c.value
+        else:
+            for k in {key(c.n1), key(c.n2)}:
+                cc_of[k] += c.value
+    for n, nd in red.nodes.items():
+        nodes_of[(nd.net or '').upper()].append(n)
     for s in segs:
         up = s['net']
-        on = lambda n: (red.net_of(n) or n).upper() == up
-        rs = [r.value for r in red.res if on(r.n1)]
-        cg = sum(c.value for c in red.caps if not c.coupling and on(c.n1))
-        cc = sum(c.value for c in red.caps if c.coupling and (on(c.n1) or on(c.n2)))
-        nodes = [n for n, nd in red.nodes.items() if (nd.net or '').upper() == up]
+        rs = rs_of.get(up, [])
+        cg = cg_of.get(up, 0.0)
+        cc = cc_of.get(up, 0.0)
+        nodes = nodes_of.get(up, [])
         rx = {x.split('.')[0].upper() for x in s.get('receivers') or []}
         path_rx = [n for n in nodes if ':' in n and n.split(':', 1)[1].upper() in rx]
         rp = max([height(n) for n in path_rx] or [height(n) for n in nodes] or [0.0])

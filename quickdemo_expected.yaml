@@ -6,7 +6,8 @@ tolerance: 0.02
 runs:                       # worst |error| vs the full DSPF, per level (summary.csv)
   wldec6_a41_tt0p5v_0c:      {pathcut: 0.385, polygon: 0.387, "0.3": 0.441}
   dff4_clk2q_tt0p5v_0c:      {pathcut: 0.002, polygon: 0.002, "0.3": 1.125}
-  addtree2_p0rise_tt0p5v_0c: {pathcut: 0.614, polygon: 0.614, "0.3": 0.537}
+  addtree2_p0rise_tt0p5v_0c: {pathcut: 0.614, polygon: 0.614, "0.3": 0.554}
+  vendfsm_block_tt0p5v_0c:   {polygon: 0.001, "0.3": 0.496}                  # block mode (whole netlist, own testbench)
 
 explains:                   # must finish without error (history.json)
   - {run: wldec6_a41_tt0p5v_0c,      stage: 3,  mode: reduced}
@@ -15,6 +16,7 @@ explains:                   # must finish without error (history.json)
   - {run: dff4_clk2q_tt0p5v_0c,      stage: 1,  mode: polygon}
   - {run: addtree2_p0rise_tt0p5v_0c, stage: 12, mode: reduced}
   - {run: addtree2_p0rise_tt0p5v_0c, stage: 12, mode: polygon}
+  - {run: vendfsm_block_tt0p5v_0c,   stage: 4,  mode: reduced}
 
 whatifs:                    # delay change of one output, percent (history.json: base -> new)
   - {run: wldec6_a41_tt0p5v_0c,      changes: wldec6_stage3/c2_vt30_polygon.yaml,           metric: WL41:pin:delay_ps, change: -5.00}
@@ -22,10 +24,12 @@ whatifs:                    # delay change of one output, percent (history.json:
   - {run: wldec6_a41_tt0p5v_0c,      changes: wldec6_stage3/c4_2xfinger_reduced.yaml,       metric: WL41:pin:delay_ps, change: -4.33}
   - {run: wldec6_a41_tt0p5v_0c,      changes: wldec6_stage3/c5_m4_AB_0p7_polygon.yaml,      metric: WL41:pin:delay_ps, change: -0.36}
   - {run: wldec6_a41_tt0p5v_0c,      changes: wldec6_stage3/c6_pi_AB_polygon.yaml,          metric: WL41:pin:delay_ps, change: +7.69}
-  - {run: dff4_clk2q_tt0p5v_0c,      changes: dff4_stage1/c2_2xfinger_reduced.yaml,         metric: OUT1:pin:delay_ps, change: -6.27}
+  - {run: dff4_clk2q_tt0p5v_0c,      changes: dff4_stage1/c2_2xfinger_reduced.yaml,         metric: OUT1:pin:delay_ps, change: -6.28}
   - {run: dff4_clk2q_tt0p5v_0c,      changes: dff4_stage1/c3_vt30_polygon.yaml,             metric: OUT1:pin:delay_ps, change: -2.45}
   - {run: dff4_clk2q_tt0p5v_0c,      changes: dff4_stage1/c4_v1_r_x2_path_polygon.yaml,     metric: OUT1:pin:delay_ps, change: +0.04}
   - {run: addtree2_p0rise_tt0p5v_0c, changes: addtree2_z1/c1_drive_split_z1path_reduced.yaml, metric: Z1:pin:delay_ps, change: +10.75}
   - {run: addtree2_p0rise_tt0p5v_0c, changes: addtree2_z1/c2_ws1_m3_r_0p7_polygon.yaml,     metric: Z1:pin:delay_ps,   change: -0.01}
   - {run: addtree2_p0rise_tt0p5v_0c, changes: addtree2_z1/c3_xumj0_2xfinger_reduced.yaml,   metric: Z1:pin:delay_ps,   change: -5.85}
   - {run: addtree2_p0rise_tt0p5v_0c, changes: addtree2_z1/c4_ws1_bad_via_polygon.yaml,      metric: Z1:pin:delay_ps,   change: +0.17}
+  - {run: vendfsm_block_tt0p5v_0c,   changes: vendfsm_block/c1_xfv_weaker_reduced.yaml,       metric: d_clk_vend,        change: +9.45}
+  - {run: vendfsm_block_tt0p5v_0c,   changes: vendfsm_block/c2_vend_out_2xfinger_reduced.yaml, metric: s_vend,            change: -22.12}

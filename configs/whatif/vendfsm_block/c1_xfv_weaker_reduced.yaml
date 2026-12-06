@@ -1,0 +1,7 @@
+# file: c1_xfv_weaker_reduced
+# question: what if the VEND flip-flop XFV had 10 % weaker transistors? (block mode: your testbench, change per measure)
+mode: reduced
+scope: {inst: XFV}
+devices:
+  - {set: {IDS0MULT: 0.9}}
+sim: true

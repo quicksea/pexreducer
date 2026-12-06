@@ -87,6 +87,7 @@ class Cell:
     level: int = 0
     x: int = 0
     y: int = 0
+    block: str = ''                             # hierarchical block: its subckt (drawn as a box, links to its page)
 
 
 @dataclass
@@ -143,22 +144,35 @@ def collect(red, sel, event, cdl, toggling) -> Tuple[Dict[str, Cell], Dict[str, 
         while n in parent:
             h += rval[n]; n = parent[n]
         return h
+    # one pass over the elements, grouped by net (was: every element scanned once per net, quadratic)
+    acc: Dict[str, NetBlock] = {net: NetBlock(net) for net in red.nets}
+    nodes_of: Dict[str, List[str]] = defaultdict(list)
+    for n, nd in red.nodes.items():
+        nodes_of[nd.net].append(n)
+    for cp in red.caps:
+        a = red.net_of(cp.n1)
+        if cp.coupling:
+            b2 = red.net_of(cp.n2)
+            for x in {a, b2}:
+                if x in acc:
+                    acc[x].cc += cp.value
+            continue
+        b = acc.get(a)
+        if b is None:
+            continue
+        b.n_c += 1
+        if cp.n1.endswith(':drv') or cp.n1 == a and a.upper() in ports:
+            b.c_near += cp.value
+        else:
+            b.c_far += cp.value
+    for r in red.res:
+        b = acc.get(red.net_of(r.n1))
+        if b is not None:
+            b.n_r += 1
     blocks: Dict[str, NetBlock] = {}
     for net in red.nets:
-        b = NetBlock(net)
-        nodes = [n for n, nd in red.nodes.items() if nd.net == net]
-        for cp in red.caps:
-            if cp.coupling:
-                if red.net_of(cp.n1) == net or red.net_of(cp.n2) == net:
-                    b.cc += cp.value
-                continue
-            if red.net_of(cp.n1) == net:
-                b.n_c += 1
-                if cp.n1.endswith(':drv') or cp.n1 == net and net.upper() in ports:
-                    b.c_near += cp.value
-                else:
-                    b.c_far += cp.value
-        b.n_r = sum(1 for r in red.res if red.net_of(r.n1) == net)
+        b = acc[net]
+        nodes = nodes_of.get(net, [])
         path_rx = [n for n in nodes if ':' in n and n.split(':', 1)[1] in cells
                    and cells[n.split(':', 1)[1]].role == 'path']
         b.r_path = max([height(n) for n in path_rx] or [max([height(n) for n in nodes] or [0.0])])
@@ -185,6 +199,51 @@ def levels(cells: Dict[str, Cell], sources) -> None:
                     lv[n] = L
         if not changed:
             break
+
+
+import re as _re
+_SEQ = _re.compile(r'(?i)^(S?DFF|DHL|DLL|LATCH|DLH|DLAT|SDF|EDFF|ICG)')   # flip-flops, latches, clock gates
+
+
+def levels_bfs(cells: Dict[str, Cell], sources) -> None:
+    """block mode: level = the longest chain of cells from the input ports, with feedback cut (flip-flop state,
+    loops): edges into flip-flops / latches are cut (they start at level 1, like a designer draws them), then a
+    depth-first walk from the inputs drops every edge back into the chain being walked; the rest is a DAG.
+    Cells the inputs never reach start a walk of their own (in name order)."""
+    import sys
+    readers: Dict[str, List[str]] = defaultdict(list)
+    for c in cells.values():
+        for n in c.ins.values():
+            readers[n].append(c.name)
+    seq = {c.name for c in cells.values() if _SEQ.search(c.master or '')}    # state elements: loops break here
+    succ = {c.name: sorted({r for n in c.outs.values() for r in readers.get(n, []) if r != c.name and r not in seq})
+            for c in cells.values()}
+    src = {s.upper() for s in sources}
+    starts = sorted({r for n in src for r in readers.get(n, [])})
+    state: Dict[str, int] = {}                          # 1 on the chain being walked, 2 done
+    dag: Dict[str, List[str]] = defaultdict(list)
+    order: List[str] = []
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * len(cells) + 100))
+
+    def walk(u):
+        state[u] = 1
+        for v in succ[u]:
+            if state.get(v) == 1:                       # feedback edge: cut
+                continue
+            dag[u].append(v)
+            if v not in state:
+                walk(v)
+        state[u] = 2
+        order.append(u)
+    for u in starts + sorted(cells):
+        if u not in state:
+            walk(u)
+    lv = {u: 1 for u in cells}
+    for u in reversed(order):                           # topological order of the DAG
+        for v in dag[u]:
+            lv[v] = max(lv[v], lv[u] + 1)
+    for c in cells.values():
+        c.level = lv[c.name]
 
 
 @dataclass
@@ -559,6 +618,96 @@ def from_cdl(cdl, top: str, static: Optional[Dict[str, int]] = None):
     inputs = [p for p in ports if p.upper() not in sup and p.upper() in used and p.upper() not in driven]
     outputs = [p for p in ports if p.upper() not in sup and p.upper() in driven]
     return cells, inputs, outputs, warns
+
+
+def block_ports(cdl, master: str, _memo=None) -> Dict[str, str]:
+    """port directions of a hierarchical block from its contents: 'out' when a leaf cell output (or an 'out' port of
+    a block inside) drives the port's net, else 'in' (supplies left out). Cached per subckt."""
+    memo = {} if _memo is None else _memo
+    master = cdl.canon(master)
+    if master in memo:
+        return memo[master]
+    memo[master] = {}                                    # recursion guard
+    driven = set()
+    for inst, child, nets in cdl.subckts.get(master, []):
+        child = cdl.canon(child)
+        pins = cdl.masters.get(child, [])
+        if cdl.is_block(child):
+            d = block_ports(cdl, child, memo)
+            driven |= {n.upper() for p, n in zip(pins, nets) if d.get(p) == 'out'}
+        else:
+            sym, pmap, outs = _symbol(child)
+            driven |= {n.upper() for p, n in zip(pins, nets) if p in outs}
+    memo[master] = {p: ('out' if p.upper() in driven else 'in') for p in cdl.masters.get(master, [])
+                    if p.upper() not in SUP}
+    return memo[master]
+
+
+def instance_view(cdl, path: str):
+    """block instance at `path` ('' = the top) -> (master, prefix, netmap, inputs, outputs) as level_cells and the
+    drawings use them; netmap: port (upper) -> the flat net it connects to. None if the path is not a block."""
+    master, prefix, netmap = cdl.top, '', {}
+    ins = outs = None
+    for comp in [c for c in path.split('/') if c]:
+        hit = next(((i, ch, nets) for i, ch, nets in cdl.subckts.get(master, []) if i.upper() == comp.upper()), None)
+        if hit is None or not cdl.is_block(hit[1]):
+            return None
+        inst, child, nets = hit
+        child = cdl.canon(child)
+        mapped = [netmap.get(n.upper()) or (n.upper() if n.upper() in SUP or n == '0' else (prefix + n).upper())
+                  for n in nets]
+        pins = cdl.masters.get(child, [])
+        d = block_ports(cdl, child)
+        netmap = {q.upper(): m for q, m in zip(pins, mapped)}
+        ins = [m for q, m in zip(pins, mapped) if d.get(q) == 'in']
+        outs = [m for q, m in zip(pins, mapped) if d.get(q) == 'out']
+        master, prefix = child, prefix + inst + '/'
+    return master, prefix, netmap, ins, outs
+
+
+def level_cells(cdl, master: str, prefix: str, netmap: Dict[str, str], leaf: Optional[Dict[str, Cell]] = None):
+    """the cells of ONE hierarchy level: the instances inside `master` placed at instance path `prefix` ('' = the
+    top), nets named as in the flat netlist (netmap: port (upper) -> net of the parent; local nets get the prefix).
+    A hierarchical child is a box (master = its subckt, pins = its ports); a leaf cell keeps its symbol, taken from
+    `leaf` (flat cells by full path, e.g. from collect: role / tied kept) when given.
+    -> (cells, warnings); cells are keyed by full path and carry .block = subckt name for boxes."""
+    cells: Dict[str, Cell] = {}
+    warns: List[str] = []
+    memo: Dict[str, Dict[str, str]] = {}
+    leaf_up = {k.upper(): v for k, v in (leaf or {}).items()}
+
+    def net(n):
+        u = n.upper()
+        return netmap.get(u) or (u if u in SUP or u == '0' else (prefix + n).upper())
+    for inst, child, nets in cdl.subckts.get(cdl.canon(master), []):
+        path = prefix + inst
+        child = cdl.canon(child)
+        pins = cdl.masters.get(child, [])
+        if cdl.is_block(child):
+            d = block_ports(cdl, child, memo)
+            c = Cell(path, child, 'block', {p: p for p in pins if p.upper() not in SUP}, 'path')
+            for p, n in zip(pins, nets):
+                if p.upper() in SUP:
+                    continue
+                (c.outs if d.get(p) == 'out' else c.ins)[p] = net(n)
+            c.block = child
+            cells[path] = c
+            continue
+        got = leaf_up.get(path.upper())
+        if got is not None:
+            cells[path] = got
+            continue
+        sym, pmap, outs = _symbol(child)
+        if sym is None:
+            warns.append(f'{path}: no symbol for master {child!r} (skipped)')
+            continue
+        c = Cell(path, child, sym, pmap, 'path')
+        for p, n in zip(pins, nets):
+            if p.upper() in SUP or p not in pmap:
+                continue
+            (c.outs if p in outs else c.ins)[p] = net(n)
+        cells[path] = c
+    return cells, warns
 
 
 def draw_cdl(cdl_path, top: str, parent, name: str = 'canvas_cdl', trigger: Optional[str] = None,

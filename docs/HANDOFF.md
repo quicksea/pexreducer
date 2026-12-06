@@ -104,6 +104,13 @@ discovery waveforms; the DSPF parse itself is 0.3 s).
 
 Each run report also has a **path waterfall** and **neighbour panels** (`emit/waves.py`, from the full-DSPF
 simulation; drawing only, no effect on netlists or results).
+**Block mode** (`mode: block`, `block.py`, `docs/BLOCK_MODE.md`): no trigger, no discovery, no path cut. The whole
+netlist is reduced (polygon; netblock with all devices and nets, coupling placement `auto`); the user's testbench
+runs on every level (`{NETLIST}` placeholder) and its `.measure` results are compared with the full DSPF.
+Explain / what-if / schematics work on block runs through stand-ins (`block.BlockEvent`, `block.BlockSel`: every input
+port a source, every transistor kept); stages = cells in logic-depth order (`canvas_gate.levels_bfs`, loops cut at
+flip-flops); what-if simulates the user's testbench (`whatif._simulate_block`).
+
 Event semantics (outputs, rise / fall / glitch, static and preamble pins, coupling-cap treatment and its limits):
 `docs/EVENT_AND_COUPLING.md`.
 
@@ -112,9 +119,10 @@ Event semantics (outputs, rise / fall / glitch, static and preamble pins, coupli
 | example (config) | path cut | polygon | tol 0.3 | pi (info) | CDL (info) |
 |---|---|---|---|---|---|
 | WLDEC6 A41 (`wldec6_a41_tt0p5v_0c.yaml`) | 0.385 % | 0.387 % | 0.441 % | 0.339 % | 58 % |
-| DFF ×4 (`dff4_clk2q_tt0p5v_0c.yaml`) | 0.002 % | 0.002 % | 1.125 % | 0.972 % | 51 % |
-| latch ×4 (`latch4_clk2q_tt0p5v_0c.yaml`) | 0.217 % | 0.216 % | 0.462 % | 0.589 % | 48 % |
-| adder tree (`addtree2_p0rise_tt0p5v_0c.yaml`) | 0.614 % | 0.614 % | 0.537 % | 0.575 % | 52 % |
+| DFF ×4 (`dff4_clk2q_tt0p5v_0c.yaml`) | 0.002 % | 0.002 % | 1.125 % | 0.974 % | 51 % |
+| latch ×4 (`latch4_clk2q_tt0p5v_0c.yaml`) | 0.217 % | 0.216 % | 0.496 % | 0.687 % | 48 % |
+| adder tree (`addtree2_p0rise_tt0p5v_0c.yaml`) | 0.614 % | 0.614 % | 0.554 % | 0.575 % | 52 % |
+| VENDFSM block mode (`vendfsm_block_tt0p5v_0c.yaml`) | – | 0.001 % | 0.496 % | – | INFO |
 
 Values are the worst |error| vs the full DSPF over delay and slew metrics. The WLDEC6 tol 0.3 per-metric errors are
 −0.441 / −0.434 / −0.257 %. A code change that moves these without a reason is a regression.
@@ -130,7 +138,7 @@ Known what-if reference points:
   - M4 A–B R ×0.7, polygon: −0.36 %.
   - Parallel pi (240 Ω, 2×2.5 fF), polygon: +7.69 %.
 - DFF stage 1 (CK):
-  - XCB NF ×2: OUT −6.3 to −6.7 %.
+  - XCB NF ×2: OUT −6.3 to −6.7 % (OUT1 −6.28 % since the gate-finger split, v0.3).
   - Vt −30 mV: −2.5 %.
 - Adder: XUMJ0 NF ×2: Z1 −5.9 %.
 

@@ -354,3 +354,118 @@ def run_report(out: Path, cfg: dict, argv: List[str], events: List[dict], total_
     except Exception:
         pass
     return p
+
+
+# ------------------------------------------------------------------ block mode (block.py)
+def _si(v) -> str:
+    """1.734e-10 -> 173.4p (SPICE prefixes, 4 digits)"""
+    if v == 0:
+        return '0'
+    m, u = 1e-15, 'f'
+    for f, x in ((1e-15, 'f'), (1e-12, 'p'), (1e-9, 'n'), (1e-6, 'u'), (1e-3, 'm'), (1, ''), (1e3, 'k'), (1e6, 'meg')):
+        if abs(v) >= f:
+            m, u = f, x
+    t = f'{v / m:.4g}'
+    return t + u
+
+
+def block_report(out: Path, cfg: dict, argv: List[str], levels: List[dict], ref: dict, names: List[str],
+                 total_s: float, code: int, notes: List[str] = (), extras: Optional[dict] = None) -> Path:
+    """levels: [{level, label, netlist, stats, sim_dir, testbench, measures, result: {err, worst, bad, status},
+    time_s, init}]; ref: the full-DSPF measures"""
+    d = out / 'report'
+    d.mkdir(parents=True, exist_ok=True)
+    v = cfg['verify']
+    tb = Path(cfg['testbench'])
+    body = [f'<h1>pexreduce run (block mode): {_e(cfg["name"])}</h1>',
+            f'<div class="muted">{_e(time.strftime("%Y-%m-%d %H:%M:%S"))} · total {total_s:.0f} s · exit {code} · '
+            f'target {100 * float(v["target"]):.1f}% per measure' +
+            (_e(' · absolute: ' + ', '.join(f'{k} {x:g}' for k, x in v['abs'].items())) if v['abs'] else '') + '</div>',
+            ''.join(f'<p class="fail">{_e(n)}</p>' for n in notes if not n.startswith('tol ')),
+            '<h2>1. Commands</h2><pre>' + _e('pexreduce ' + ' '.join(argv)) + '</pre>',
+            f'<p>config: <a href="{_e(rel(out / "config.resolved.yaml", d))}">config.resolved.yaml</a> · netlist '
+            f'<code>{_e(cfg["input"]["netlist"])}</code> · testbench <code>{_e(tb.name)}</code> '
+            f'(<code>{{NETLIST}}</code> = each level; one copy per level below)</p>']
+    ini = cfg.get('init') or {}
+    if ini.get('nets'):
+        body.append(f'<p>start state: {_e(ini.get("mode", "nodeset"))} on {len(ini["nets"])} nets inside '
+                    f'{_e(ini["instance"])}</p>')
+    body.append('<h2>2. Levels</h2>')
+    rows = []
+    for L in levels:
+        st = L.get('stats') or {}
+        r = L.get('result') or {}
+        sd = Path(L['sim_dir']) if L.get('sim_dir') else None
+        files = []
+        if sd and sd.exists():
+            for f, lab in ((sd / L.get('testbench', ''), 'testbench'), *(((x, x.suffix[1:]) for x in sorted(sd.glob('*.mt*')))),
+                           (sd / 'spectre.log', 'log')):
+                if f.is_file():
+                    files.append(f'<a href="{_e(rel(f, d))}">{_e(lab)}</a>')
+        status = r.get('status') or ('REFERENCE' if L['level'] == 'dspf' and ref else 'NOT SIMULATED')
+        rows.append([L['label'], st.get('R', ''), (st.get('C', 0) - st.get('Cc', 0)) if st else '', st.get('Cc', ''),
+                     st.get('devices', ''), f"{r['worst']:.3f}%" if r.get('worst') is not None and r else '', status,
+                     (_Raw(f'<code title="large file: open it in your editor">{_e(L["netlist"])}</code>')
+                      if L['level'] == 'dspf' else link(rel(L['netlist'], d), Path(L['netlist']).name)),
+                     _Raw(' · '.join(files)), f"{L['time_s']:.1f} s" if L.get('time_s') is not None else ''])
+    body.append(table_html(['level', 'R', 'Cg', 'Cc', 'MOSFET', 'worst err', 'status', 'netlist', 'simulation',
+                            'sim time'], rows))
+    body.append('<div class="muted">Every level is the whole netlist, a drop-in for the DSPF (same subckt and port '
+                'order). worst err = largest |relative error| over the measures without an absolute tolerance. '
+                'cdl (no parasitics) is information only.</div>')
+    if ref:
+        body.append('<h2>3. Measures (value, and error vs the full DSPF)</h2>')
+        mrows = []
+        sim_lv = [L for L in levels if L['level'] != 'dspf' and L.get('measures') is not None]
+        for n in names:
+            r = [n + (f' (±{_si(v["abs"][n])})' if n in v['abs'] else ''), '' if ref.get(n) is None else _si(ref[n])]
+            for L in sim_lv:
+                g = (L.get('measures') or {}).get(n)
+                e = ((L.get('result') or {}).get('err') or {}).get(n)
+                bad = n in ((L.get('result') or {}).get('bad') or [])
+                ab = v['abs'].get(n)
+                txt = 'failed' if g is None else (f'{_si(g)} (Δ {_si(g - ref[n])})' if ab is not None and ref.get(n) is not None
+                                                  else f'{_si(g)} ({e:+.3f}%)' if isinstance(e, float) else _si(g))
+                r.append(_Raw(f'<span class="{"fail" if bad and L["level"] != "cdl" else ""}">{_e(txt)}</span>'))
+            mrows.append(r)
+        body.append(table_html(['measure', 'full DSPF'] + [L['label'] for L in sim_lv], mrows))
+    ex = extras or {}
+    wv = ex.get('waves') or {}
+    if wv.get('waterfall') and Path(wv['waterfall']).exists():
+        body.append('<h3>Waveforms (your testbench, full DSPF)</h3><div class="muted">One row per net that switches: '
+                    'the inputs, the stage nets and the outputs, sorted by the first 50 % crossing after the first '
+                    f'input edge ({_e(str(wv.get("trigger", "")))}); later input edges are red dashed lines.'
+                    f'{" " + _e(wv["note"]) + "." if wv.get("note") else ""}</div>')
+        body.append(f'<p><img src="{_e(rel(wv["waterfall"], d))}" style="max-width:100%"></p>')
+        if wv.get('neighbours') and Path(wv['neighbours']).exists():
+            body.append(f'<p><img src="{_e(rel(wv["neighbours"], d))}" style="max-width:100%"></p>')
+        if wv.get('rows'):
+            body.append(table_html(['net (victim)', 'coupled net that moves', 'Cc', 'share of victim C',
+                                    'treatment', 'ΔV aggressor / victim over the edge', 'Miller k (info)'], wv['rows']))
+    hist = ensure_history(out)
+    cfg_src = argv[1] if len(argv) > 1 else ''
+    body.append('<h2>4. Schematics, explain and what-if</h2><ul>')
+    for lab, key in (('reduced netlist, gate level (cells in logic-depth order, RC per net)', 'schematic'),
+                     ('pre-layout CDL', 'prelayout')):
+        if ex.get(key) and Path(ex[key]).exists():
+            body.append(f'<li><a href="{_e(rel(ex[key], d))}">{_e(lab)}</a></li>')
+    body.append(f'<li><a href="{_e(rel(hist, d))}">history of explain and whatif calls</a></li></ul>')
+    body.append('<pre>' + _e('\n'.join([
+        f'pexreduce explain {cfg_src} --list                 # stages: cell output nets in logic-depth order',
+        f'pexreduce explain {cfg_src} --stage 3              # R / C of a stage by layer, original DSPF lines',
+        f'pexreduce explain {cfg_src} --net CLK              # any net by name (inputs too)',
+        f'pexreduce explain {cfg_src} --stage 3 --mode polygon',
+        f'pexreduce whatif  {cfg_src} --changes my_change.yaml   # your testbench on base and changed netlists'])) + '</pre>')
+    if ex.get('stages'):
+        body.append('<h3>Stages (for explain / whatif --stage K)</h3>' + table_html(
+            ['stage', 'segment', 'driver cell', 'R max (driver→receiver)', 'R total (sum)', 'Cg', 'Cc', 'elements'],
+            [[s_['stage'], ', '.join(s_['ids']) or s_['net'], s_.get('cell', ''), s_.get('R', ''), s_.get('Rt', ''),
+              s_.get('Cg', ''), s_.get('Cc', ''), s_.get('n', '')] for s_ in ex['stages']]))
+    nets_notes = [n for n in notes if n.startswith('tol ')]          # the others are shown at the top
+    if nets_notes:
+        body.append('<h2>5. Nets not reduced</h2><ul>' + ''.join(f'<li>{_e(n)}</li>' for n in nets_notes) + '</ul>'
+                    '<div class="muted">Larger than reduce.max_net_nodes / max_leaves: a supply is one node (ideal '
+                    'rail), a signal net is kept as extracted. Details per net: tol&lt;tol&gt;/blocks.json.</div>')
+    p = d / 'index.html'
+    p.write_text(_doc(f'pexreduce {cfg["name"]} (block)', '\n'.join(body)))
+    return p

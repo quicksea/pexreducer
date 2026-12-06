@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ======================================================================================================
-#  pexreduce quick demo: three small studies, step by step (about 3 minutes)
+#  pexreduce quick demo: four small studies, step by step (about 3 minutes)
 #  At the end it writes pexreduce_quickdemo_tutorial.html: the same steps explained, with charts and drawings.
 #
 #  How to use this file
@@ -82,7 +82,7 @@ python3 -m pexreduce explain configs/dff4_clk2q_tt0p5v_0c.yaml --stage 1
 step "11. Explain stage 1, polygon level: 67 shapes on CK."
 python3 -m pexreduce explain configs/dff4_clk2q_tt0p5v_0c.yaml --stage 1 --mode polygon
 
-step "12. What if the clock buffer XCB had 2x fingers? (reduced). Expected: OUT1 -6.27 %."
+step "12. What if the clock buffer XCB had 2x fingers? (reduced). Expected: OUT1 -6.28 %."
 python3 -m pexreduce whatif configs/dff4_clk2q_tt0p5v_0c.yaml --changes configs/whatif/dff4_stage1/c2_2xfinger_reduced.yaml
 
 step "13. What if XCB had a 30 mV lower Vt? (polygon). Expected: OUT1 -2.45 %."
@@ -95,7 +95,7 @@ python3 -m pexreduce whatif configs/dff4_clk2q_tt0p5v_0c.yaml --changes configs/
 # ======================================================================================================
 #  Study 3: 2-bit adder tree, P0 rise -> Z0..Z3. Z1 is the slowest output; its path: stages 1, 5, 8, 12, 15
 # ======================================================================================================
-step "15. Reduce + verify the adder (about 25 s). Worst error: 0.614 / 0.614 / 0.537 %."
+step "15. Reduce + verify the adder (about 25 s). Worst error: 0.614 / 0.614 / 0.554 %."
 python3 -m pexreduce run configs/addtree2_p0rise_tt0p5v_0c.yaml
 
 step "16. Explain stage 12 (net WS1, the most resistive net on the Z1 path), reduced level."
@@ -117,6 +117,30 @@ python3 -m pexreduce whatif configs/addtree2_p0rise_tt0p5v_0c.yaml --changes con
 step "21. What if one V1 via on WS1 were bad (+500 ohm in series)? (polygon). Expected: Z1 +0.17 %."
 python3 -m pexreduce whatif configs/addtree2_p0rise_tt0p5v_0c.yaml --changes configs/whatif/addtree2_z1/c4_ws1_bad_via_polygon.yaml
 
+
+# ======================================================================================================
+#  Study 4: block mode. A vending-machine state machine (4 flip-flops): no single trigger, a start state,
+#  your own testbench. The whole netlist is reduced; the testbench runs on every level; its .measure
+#  results are compared with the full DSPF (docs/BLOCK_MODE.md).
+# ======================================================================================================
+step "21b. Block mode: VENDFSM with its own testbench (about 20 s)." \
+     "   Config: configs/vendfsm_block_tt0p5v_0c.yaml (mode: block, testbench:, init: start state credit 10c)." \
+     "   Testbench: inputs/vendfsm/tb_vendfsm_block.sp ({NETLIST} = each level, .measure lines)." \
+     "   Look at: per measure, value and error vs the full DSPF. Worst error: polygon 0.001 %, reduced 0.496 %."
+python3 -m pexreduce run configs/vendfsm_block_tt0p5v_0c.yaml
+
+step "21c. Explain in block mode: the stage list (cells in logic-depth order from the inputs, loops cut at the" \
+     "   flip-flops), then stage 4 (VENDB, the VEND flip-flop output) by layer. Schematic: runs/vendfsm_block_tt0p5v_0c/tol0.3/schematic/"
+python3 -m pexreduce explain configs/vendfsm_block_tt0p5v_0c.yaml --list
+python3 -m pexreduce explain configs/vendfsm_block_tt0p5v_0c.yaml --stage 4
+
+step "21d. What-if in block mode: the VEND flip-flop 10 % weaker. Your testbench runs on base and changed netlists." \
+     "   Expected: d_clk_vend +9.45 %, s_vend +4.48 %."
+python3 -m pexreduce whatif configs/vendfsm_block_tt0p5v_0c.yaml --changes configs/whatif/vendfsm_block/c1_xfv_weaker_reduced.yaml
+
+step "21e. What-if: the VEND output inverter with 2x fingers. Expected: s_vend -22.1 % (sharper), d_clk_vend +0.80 %" \
+     "   (the bigger gate loads the flip-flop output)."
+python3 -m pexreduce whatif configs/vendfsm_block_tt0p5v_0c.yaml --changes configs/whatif/vendfsm_block/c2_vend_out_2xfinger_reduced.yaml
 
 # ======================================================================================================
 step "22. Check every result against the reference numbers (quickdemo_expected.yaml)."

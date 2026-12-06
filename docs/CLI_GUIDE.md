@@ -49,7 +49,7 @@ whatif CONFIG --changes FILE.yaml [--check] [--no-page]
 - A file with several cases (`---`) runs them one after another and prints a summary table.
 
 ## 2. The run config (YAML)
-Paths are relative to the config file's folder. Required: `input`, `trigger`, `supplies`.
+Paths are relative to the config file's folder. Required: `input`, `trigger`, `supplies` (event mode, the default).
 
 ```yaml
 name: dff4_clk2q_tt0p5v_0c        # results in output_dir (default runs/{name})
@@ -90,6 +90,9 @@ init: {mode: nodeset, nets: {QN0: 1}}            # optional: initial state of st
 emit: {readable: true, schematic: {enable: true, level: gate, prelayout: true}}
 output_dir: ../runs/{name}
 ```
+**Block mode** (`mode: block`): no trigger; the whole netlist is reduced and *your* testbench (with a `{NETLIST}`
+placeholder and `.measure` lines) runs on every level; required keys `input`, `testbench`. See `docs/BLOCK_MODE.md`.
+
 Older configs without `levels:` still work: `emit.pathcut / polygon / pi` and `verify.enable` are read as before
 (with `levels:` present they are ignored, with a warning). What an event means (outputs, glitches, which couplings
 are kept): `docs/EVENT_AND_COUPLING.md`.

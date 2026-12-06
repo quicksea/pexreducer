@@ -11,6 +11,8 @@ const S = { configs: [], sel: null, lastSel: null, job: null, since: 0, timer: n
             whatifFile: null, promptKind: 'whatif', promptReq: '' };
 const enc = encodeURIComponent;
 const card = (html) => `<div class="card">${html}</div>`;
+const cfgOf = (p) => S.configs.find((c) => c.path === p) || {};
+const isBlock = (p) => cfgOf(p).mode === 'block';
 
 async function api(path, body) {
   const opt = body === undefined ? {} : {
@@ -33,7 +35,7 @@ async function loadProject(keep, init) {
   for (const c of p.configs) {
     const d = document.createElement('div');
     d.className = 'cfg' + (S.sel === c.path ? ' on' : '');
-    d.innerHTML = `<div class="t">${esc(c.file)}</div><div class="s">${statusLine(c)}</div>`;
+    d.innerHTML = `<div class="t">${esc(c.file)}${c.mode === 'block' ? ' <span class="pill mode" title="block mode: whole netlist + your testbench">block</span>' : ''}</div><div class="s">${statusLine(c)}</div>`;
     d.onclick = () => select(c.path);
     box.appendChild(d);
   }
@@ -102,8 +104,14 @@ function renderConfig(c) {
     <h2>${esc(c.name)}</h2><div class="muted">${esc(c.path)}</div>
     <div class="kv">
       <div>netlist</div><div><code>${esc(c.netlist)}</code> (top ${esc(c.top)})</div>
-      <div>trigger</div><div>${esc(c.trigger)}</div>
-      <div>events</div><div>${esc(c.events.join(', '))}</div>
+      ${c.mode === 'block' ? `<div>mode</div><div><b>block</b>: the whole netlist, your testbench on every level</div>
+      <div>testbench</div><div>${c.testbench ? `<a href="${fileUrl(c.testbench)}" target="_blank">${esc(c.testbench_name)}</a>`
+        : `<code>${esc(c.testbench_path)}</code>`} <span class="muted">({NETLIST} = each level; its .measure results are compared)</span></div>
+      <div>start state</div><div>${esc(c.init) || '<span class="muted">none (init: not set)</span>'}</div>
+      <div>pass when</div><div>every measure within ${esc((100 * (c.target || 0.05)).toFixed(1))} % of the full DSPF${
+        Object.keys(c.abs || {}).length ? '; absolute: ' + esc(Object.entries(c.abs).map(([k, v]) => `${k} ${v}`).join(', ')) : ''}</div>`
+      : `<div>trigger</div><div>${esc(c.trigger)}</div>
+      <div>events</div><div>${esc(c.events.join(', '))}</div>`}
       <div>output</div><div><code>${esc(c.output_dir)}</code></div>
     </div>
     <details><summary>show the YAML</summary><pre class="yaml">${esc(c.text)}</pre></details>
@@ -165,10 +173,14 @@ const LEVELS = [['dspf', 'DSPF (full)', 'the input; the reference every level is
   ['pi', 'pi (simplest)', 'one C1-R-C2 per net'],
   ['cdl', 'CDL (no parasitics)', 'the pre-layout netlist as it is; same stimulus and models']];
 const LOCKED = ['dspf', 'reduced', 'cdl'];
+const BLOCK_TIPS = { reduced: 'a few R per net, the whole netlist (always written)', polygon: 'one R per layer shape, the whole netlist' };
+const lvList = (c) => (c.mode === 'block'
+  ? LEVELS.filter(([k]) => ['dspf', 'polygon', 'reduced', 'cdl'].includes(k)).map(([k, n, t]) => [k, n, BLOCK_TIPS[k] || t])
+  : LEVELS);
 
 function levelGrid(c) {
   const y = c.levels || {};
-  const rows = LEVELS.map(([k, name, tip]) => {
+  const rows = lvList(c).map(([k, name, tip]) => {
     const v = y[k] || {};
     const lock = LOCKED.includes(k);
     const noCdl = k === 'cdl' && !c.has_cdl;
@@ -186,7 +198,7 @@ function levelGrid(c) {
 function levelState(c) {
   const y = c.levels || {};
   const sim = [], netlists = [], diff = [];
-  for (const [k, name] of LEVELS) {
+  for (const [k, name] of lvList(c)) {
     const n = document.querySelector(`.lvn[data-k="${k}"]`).checked, s = document.querySelector(`.lvs[data-k="${k}"]`).checked;
     if (s) sim.push(k);
     if (n && !LOCKED.includes(k)) netlists.push(k);
@@ -204,7 +216,7 @@ function wireLevels(c, preview) {
     const dspf = document.querySelector('.lvs[data-k="dspf"]');
     if (e && e.target.classList.contains('lvs') && e.target.checked && e.target.dataset.k !== 'dspf') dspf.checked = true;
     if (e && e.target === dspf && !dspf.checked) document.querySelectorAll('.lvs').forEach((x) => (x.checked = false));
-    for (const [k] of LEVELS) {
+    for (const [k] of lvList(c)) {
       const n = document.querySelector(`.lvn[data-k="${k}"]`), s = document.querySelector(`.lvs[data-k="${k}"]`);
       if (LOCKED.includes(k)) continue;
       if (s.checked) n.checked = true;
@@ -218,7 +230,7 @@ function wireLevels(c, preview) {
   };
   document.querySelectorAll('.lvn, .lvs').forEach((x) => (x.onchange = fix));
   $('#lvreset').onclick = () => {
-    for (const [k] of LEVELS) {
+    for (const [k] of lvList(c)) {
       const v = (c.levels || {})[k] || {};
       if (!LOCKED.includes(k)) document.querySelector(`.lvn[data-k="${k}"]`).checked = !!v.netlist;
       const s = document.querySelector(`.lvs[data-k="${k}"]`);
@@ -229,7 +241,7 @@ function wireLevels(c, preview) {
   $('#lvsave').onclick = async () => {
     const st = levelState(c);
     const lv = {};
-    for (const [k] of LEVELS) lv[k] = { netlist: LOCKED.includes(k) || st.netlists.includes(k), sim: st.sim.includes(k) };
+    for (const [k] of lvList(c)) lv[k] = { netlist: LOCKED.includes(k) || st.netlists.includes(k), sim: st.sim.includes(k) };
     if (!confirm(`Write these levels into ${c.path}?\n${st.diff.join('\n')}\n\nThe old file goes to the trash.`)) return;
     try {
       const r = await api('/api/config/levels', { config: c.path, levels: lv });
@@ -247,6 +259,7 @@ function wireLevels(c, preview) {
 function renderResults(c) {
   const r = (c && c.run) || {};
   if (c.error || !r.exists) { $('#results').innerHTML = c.error ? '' : '<div class="card muted">No run yet for this config.</div>'; return; }
+  if (r.mode === 'block') return renderBlockResults(c, r);
   const links = [['Run report', r.report], ['Summary', r.summary], ['Explain / what-if history', r.history]]
     .filter((l) => l[1]).map((l) => `<a href="${fileUrl(l[1])}" target="_blank">${l[0]}</a>`).join('');
   let h = `<div class="card"><h2>Last run <span class="muted" style="font-weight:400;font-size:14px">${esc(r.when)}</span></h2>
@@ -291,6 +304,76 @@ function renderResults(c) {
       catch (_) { ev.target.textContent = 'selected: press Ctrl+C'; }
     };
   }));
+}
+
+// block mode: one row per level (whole netlist), then every .measure with its value and error per level
+const statusPill = (s) => (s === 'PASS' ? '<span class="pill ok">PASS</span>'
+  : s === 'REFERENCE' ? '<span class="pill none" title="every level is compared with this simulation">reference</span>'
+  : s === 'INFO' ? '<span class="pill none" title="cdl: no parasitics, shown for insight, never fails the run">info</span>'
+  : s === 'NOT VERIFIED' ? '<span class="pill none">not simulated</span>' : `<span class="pill bad">${esc(s || '?')}</span>`);
+const si = (v) => {                                   // 1.734e-10 -> 173.4p (engineering notation, SPICE prefixes)
+  if (v === 0) return '0';
+  const a = Math.abs(v), P = [[1e-15, 'f'], [1e-12, 'p'], [1e-9, 'n'], [1e-6, 'u'], [1e-3, 'm'], [1, ''], [1e3, 'k'], [1e6, 'meg']];
+  let [m, u] = P[0];
+  for (const [f, x] of P) if (a >= f) [m, u] = [f, x];
+  return (v / m).toPrecision(4).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '') + u;
+};
+const fmtv = (v) => (v === null || v === undefined ? 'failed' : si(+v));
+
+function renderBlockResults(c, r) {
+  const links = [['Run report', r.report], ['Summary', r.summary], ['Schematic (reduced)', r.schematic],
+    ['Schematic (pre-layout CDL)', r.prelayout], ['Explain / what-if history', r.history]]
+    .filter((l) => l[1]).map((l) => `<a href="${fileUrl(l[1])}" target="_blank">${l[0]}</a>`).join('');
+  const rows = r.levels.map((l) => {
+    const nl = l.path ? `<a href="#" class="showpath" data-path="${esc(l.path)}" title="large file: shows the path, does not open it">netlist</a>`
+      : l.netlist ? `<a href="${fileUrl(l.netlist)}" target="_blank">netlist</a>` : '';
+    const sim = [['testbench', l.testbench], ['mt0', l.mt0], ['log', l.log]].filter((x) => x[1])
+      .map((x) => `<a href="${fileUrl(x[1])}" target="_blank">${x[0]}</a>`).join(' · ');
+    const bad = l.bad && l.bad.length && l.status === 'FAIL' ? ` <span class="muted" title="${esc(l.bad.join(', '))}">${l.bad.length} out</span>` : '';
+    return `<tr><td>${esc(l.level)}</td><td class="n">${esc(l.R)}</td><td class="n">${esc(l.C)}</td><td class="n">${esc(l.Cc)}</td>
+      <td class="n">${esc(l.MOSFET)}</td><td class="n">${l.worst !== '' ? esc(l.worst) + ' %' : ''}</td><td>${statusPill(l.status)}${bad}</td>
+      <td>${nl}</td><td>${sim}</td></tr>`;
+  }).join('');
+  const ml = r.measure_levels || [];
+  const mrows = (r.measures || []).map((m) => `<tr><td><code>${esc(m.name)}</code>${m.abs != null ? ` <span class="muted" title="judged on the difference">±${esc(m.abs)}</span>` : ''}</td>
+    <td class="n">${esc(fmtv(m.ref))}</td>${m.levels.map((x, i) => {
+      const t = x.value === null || x.value === undefined ? 'failed'
+        : m.abs != null && m.ref != null ? `${fmtv(x.value)} (Δ ${si(x.value - m.ref)})`
+        : x.err !== null && x.err !== undefined ? `${fmtv(x.value)} (${x.err >= 0 ? '+' : ''}${x.err.toFixed(3)} %)` : fmtv(x.value);
+      const cls = x.bad && !/^cdl/.test(ml[i] || '') ? ' class="n fail"' : ' class="n"';
+      return `<td${cls}>${esc(t)}</td>`;
+    }).join('')}</tr>`).join('');
+  $('#results').innerHTML = card(`<h2>Last run <span class="muted" style="font-weight:400;font-size:14px">${esc(r.when)}</span></h2>
+    <div class="links">${links}</div>
+    <h3>Levels <span class="muted" style="font-weight:400">· block mode: every level is the whole netlist</span></h3>
+    <table><tr><th>level</th><th class="n">R</th><th class="n">C (ground)</th><th class="n">Cc</th><th class="n">MOSFET</th>
+      <th class="n">worst error vs full</th><th>status</th><th></th><th>simulation</th></tr>${rows}</table>
+    <details ${(r.measures || []).length <= 12 ? 'open' : ''}><summary>Measures: value (error vs the full DSPF) · ${(r.measures || []).length} from your testbench</summary>
+    <table><tr><th>measure</th><th class="n">full DSPF</th>${ml.map((x) => `<th class="n">${esc(x)}</th>`).join('')}</tr>${mrows}</table></details>
+    ${wfFigures(r, 'Waterfall from your testbench (full DSPF): inputs, the stage nets that switch and the outputs, sorted by the first 50 % crossing after the first input edge')}
+    <div class="muted" style="font-size:12px">Explain and What-if: stage K = the output net of the K-th cell in logic-depth
+      order (from the inputs); any net also by name. What-if simulates your testbench on base and changed netlists.</div>`);
+  hotWaterfalls(c.path);
+  document.querySelectorAll('#results .showpath').forEach((a) => (a.onclick = (e) => {
+    e.preventDefault();
+    const tr = a.closest('tr');
+    let nx = tr.nextElementSibling;
+    if (nx && nx.classList.contains('pathrow')) { nx.remove(); return; }
+    nx = document.createElement('tr');
+    nx.className = 'pathrow';
+    nx.innerHTML = `<td colspan="9"><code class="sel">${esc(a.dataset.path)}</code> <span class="muted">large file: open it in your editor</span></td>`;
+    tr.after(nx);
+  }));
+}
+
+function wfFigures(r, cap) {                          // block mode: the waterfall + neighbour panels of the run
+  const w = (r.waves || [])[0] || {};
+  if (!w.waterfall) return '';
+  let h = `<h3>Waveforms</h3><figure><div class="wf" data-src="${esc(w.waterfall)}"><img src="${fileUrl(w.waterfall)}" alt="waterfall"></div>
+    <figcaption>${esc(cap)}${w.note ? ' · ' + esc(w.note) : ''} · click an underlined net or "stage K" for explain / what-if / prompt ·
+    <a href="${fileUrl(w.waterfall)}" target="_blank">open</a></figcaption></figure>`;
+  if (w.neighbours) h += `<details><summary>coupled nets that move (neighbour panels)</summary><figure><img src="${fileUrl(w.neighbours)}" alt="neighbours"></figure></details>`;
+  return h;
 }
 
 // P3: the waterfall SVG inline; nets that are path stages (and the "stage K" labels) open the action menu
@@ -407,7 +490,7 @@ function stageMenu(e, cfg, s) {
   m.innerHTML = `<div class="h">stage ${s.stage} · ${esc(s.net)}</div>
     <div class="i" data-a="er">Explain, reduced level</div>
     <div class="i" data-a="ep">Explain, polygon level (shapes + drawing)</div>
-    <div class="i" data-a="eq">Explain, simplest level (pi: C1-R-C2)</div>
+    ${isBlock(cfg) ? '' : '<div class="i" data-a="eq">Explain, simplest level (pi: C1-R-C2)</div>'}
     <div class="i" data-a="wi">New what-if on this stage…</div>
     <div class="i" data-a="pr">${picked ? 'Remove from' : 'Add to'} the LLM prompt</div>`;
   m.style.left = Math.min(e.pageX, window.innerWidth - 260) + 'px';
@@ -499,6 +582,9 @@ function bindAutoName(kind) {
   fill();
 }
 
+// an LLM answer with no YAML, only numbered questions (the prompt tells it to ask when a fact is missing)
+const asksQuestions = (t) => !/^\s*[A-Za-z_]+\s*:/m.test(t) && (t.match(/^\s*\d+[.)].*\?\s*$/gm) || []).length >= 1;
+
 // an LLM answer usually wraps the YAML in a ``` block: keep only that block
 function unfence() {
   const ta = $('#ptext');
@@ -520,18 +606,30 @@ function renderPaste(text, name) {
       answer). <b>Check</b> runs the tool's own config loader on it, as if it were saved in <code>configs/</code>; relative
       paths are resolved from there. <b>Save</b> writes <code>configs/&lt;file name&gt;</code> (never overwrites) and logs it
       in <code>cmd.log</code>.</p>
-    <div class="row"><label>file name <input class="txt" id="pname" value="${esc(name || '')}" placeholder="filled from the name: key"></label></div>
+    <div class="row"><label>file name <input class="txt" id="pname" value="${esc(name || '')}" placeholder="filled from the name: key"></label>
+      <button class="mini" id="pblock" title="a block-mode config: whole netlist + your own testbench with .measure lines">block config template</button></div>
     <textarea class="yaml" id="ptext" spellcheck="false" placeholder="name: ...&#10;input: {netlist: ../inputs/..., top: ..., cdl: ...}&#10;...">${esc(text || '')}</textarea>
     <div class="row"><button class="sec" id="pcheck">Check</button><button class="btn" id="psave" disabled>Save</button>
       <span class="muted" id="pnote">Check first; Save is enabled when the check passes.</span></div>
     <div id="pres"></div>`;
   bindSwitch('config');
   bindAutoName('config');
+  $('#pblock').onclick = () => {
+    if ($('#ptext').value.trim() && !confirm('Replace the text in the box with the block-mode template?')) return;
+    $('#ptext').value = BLOCK_TEMPLATE; $('#ptext').dispatchEvent(new Event('input'));
+    if (!$('#pname').value) $('#pname').value = 'my_block.yaml';
+  };
   let checked = null;
   const invalidate = () => { checked = null; $('#psave').disabled = true; };
   $('#pname').oninput = invalidate; $('#ptext').oninput = invalidate;
   $('#pcheck').onclick = async () => {
     const note = unfence();
+    if (!note && asksQuestions($('#ptext').value)) {
+      $('#pres').innerHTML = `<div class="errbox">This answer has no YAML: the LLM is asking you questions (it needs facts
+        the request did not give: testbench, supply rails, start state ...). Answer them in the LLM window, then paste
+        the YAML it writes.</div>`;
+      return;
+    }
     const body = { name: $('#pname').value, text: $('#ptext').value };
     let r;
     try { r = await api('/api/config/check', body); } catch (e) { $('#pres').innerHTML = `<div class="errbox">${esc(e.message)}</div>`; return; }
@@ -554,13 +652,42 @@ function renderPaste(text, name) {
   };
 }
 
+const BLOCK_TEMPLATE = `# block mode: the whole netlist is reduced; your testbench runs on every level and its .measure
+# results are compared with the full DSPF (docs/BLOCK_MODE.md). Paths are relative to configs/.
+name: my_block
+mode: block
+input:
+  netlist: ../inputs/MYBLOCK.dspf
+  cdl: ../inputs/MYBLOCK.cdl          # optional: the cdl level (no parasitics, info only)
+  top: MYBLOCK
+testbench: ../inputs/tb_myblock.sp    # must contain .include "{NETLIST}" and .measure lines
+supplies: [VDD, VSS]                  # rail names (the testbench drives them)
+reduce:
+  tol: 0.3
+levels:
+  polygon: {netlist: true, sim: true}
+  reduced: {netlist: true, sim: true}
+  cdl:     {sim: false}
+# init:                               # optional start state (latches, flops, state machines)
+#   instance: XDUT                    # the block's instance name in the testbench
+#   mode: nodeset
+#   nets: {XF1/SH: 0.5, XF1/SS: 0}    # DSPF net names, volts
+verify:
+  target: 0.05                        # every measure within 5 % of the full DSPF
+  # abs: {glitch: 10m}                # measures judged on the difference instead (logic levels, glitches)
+simulator: {includes: [], temp: 25, jobs: 2}
+output_dir: ../runs/{name}
+`;
+
 function showCheck(r) {
   let h = r.ok ? '<div class="okbox">✔ The config loads.</div>' : `<div class="errbox">✘ ${esc(r.error || 'not valid')}</div>`;
   if (r.warnings && r.warnings.length) h += '<ul class="msgs">' + r.warnings.map((w) => `<li class="warn">${esc(w)}</li>`).join('') + '</ul>';
   if (r.info) {
     const i = r.info;
-    h += `<div class="kv"><div>name</div><div>${esc(i.name)}</div><div>trigger</div><div>${esc(i.trigger)}</div>
-      <div>events</div><div>${esc(i.events.join(', '))}</div><div>static pins</div><div>${esc(i.static) || '<span class="muted">none</span>'}</div>
+    const blk = (i.events || []).length === 1 && i.events[0] === 'block';
+    h += `<div class="kv"><div>name</div><div>${esc(i.name)}</div>${blk ? `<div>mode</div><div>block · testbench ${esc(i.trigger.replace(/^block: /, ''))}</div>`
+      : `<div>trigger</div><div>${esc(i.trigger)}</div>`}
+      ${blk ? '' : `<div>events</div><div>${esc(i.events.join(', '))}</div><div>static pins</div><div>${esc(i.static) || '<span class="muted">none</span>'}</div>`}
       <div>output</div><div><code>${esc(i.output_dir)}</code></div></div>`;
   }
   $('#pres').innerHTML = h;
@@ -589,10 +716,11 @@ async function renderExplain(cfg) {
       <td class="n">${bar(s.Cg, mC, 'c')}${num(s.Cg, 3)}</td>
       <td class="n">${bar(s.Cc, mCc, 'cc')}${num(s.Cc, 3)}</td><td class="n">${esc(s.n ?? '')}</td>
       <td><div class="acts"><button class="mini" data-a="ep">polygon</button><button class="mini" data-a="er">reduced</button>
-          <button class="mini" data-a="eq" title="simplest level: one C1-R-C2">pi</button>
+          ${isBlock(cfg) ? '' : '<button class="mini" data-a="eq" title="simplest level: one C1-R-C2">pi</button>'}
           <button class="mini" data-a="wi">what-if</button><button class="mini" data-a="pr" title="add to / remove from the LLM prompt">± prompt</button></div></td></tr>`).join('');
   box.innerHTML = card(`<h2>Explain · ${esc(cfg)}</h2>
-    <p class="muted">Stages of the event path${st.event ? ' (event ' + esc(st.event) + ')' : ''}: stage K = the net after the K-th path cell.
+    <p class="muted">${isBlock(cfg) ? 'Stages of the block (whole netlist): stage K = the output net of the K-th cell, cells in logic-depth order from the inputs (loops cut at flip-flops / latches); input nets: explain --net NAME.'
+      : `Stages of the event path${st.event ? ' (event ' + esc(st.event) + ')' : ''}: stage K = the net after the K-th path cell.`}
       <b>reduced</b> = which original layers / DSPF lines make up each reduced R and C; <b>polygon</b> = the shape chain with a
       layout drawing. Each runs <code>explain --stage K</code> as a job and writes a page. Click a row for the same menu as on the waterfall.</p>
     <table class="wide"><tr><th>stage</th><th>net</th><th>driver</th><th class="n" title="driver to the farthest receiver">R max (ohm)</th>
@@ -683,25 +811,28 @@ function snapshot(x) {
   if (!x) return '';
   if (x.cases) return casesSnapshot(x);
   const m = x.metrics || {};
-  const rows = Object.entries(m).filter(([k]) => /delay|slew/.test(k)).map(([k, v]) => {
-    const [b, w] = v, pc = b ? 100 * (w - b) / b : 0;
-    return `<tr><td>${esc(k)}</td><td class="n">${(+b).toFixed(2)}</td><td class="n">${(+w).toFixed(2)}</td>
+  const blk = x.event === 'block';                    // block: every .measure of your testbench, SI units
+  const rows = Object.entries(m).filter(([k]) => blk || /delay|slew/.test(k)).map(([k, v]) => {
+    const [b, w] = v, pc = b ? 100 * (w - b) / Math.abs(b) : 0;
+    const f = (z) => (blk ? fmtv(z) : (+z).toFixed(2));
+    return `<tr><td>${esc(k)}</td><td class="n">${f(b)}</td><td class="n">${f(w)}</td>
       <td class="n" style="color:${pc > 0.05 ? 'var(--red)' : pc < -0.05 ? 'var(--good)' : 'inherit'}">${pc >= 0 ? '+' : ''}${pc.toFixed(2)} %</td></tr>`;
   }).join('');
   const imgs = (x.images || []).slice(0, 2).map((p) => `<a href="${fileUrl(p)}" target="_blank" title="${esc(p.split('/').pop())}">
       <img class="thumb" src="${fileUrl(p)}" alt=""></a>`).join('');
   return `<div class="snapbox">${x.headline ? `<div><b>${esc(x.headline)}</b></div>` : ''}
     ${x.changes ? `<div class="muted">${esc(x.changes)}</div>` : ''}
-    ${rows ? `<table class="mini"><tr><th>metric (ps)</th><th class="n">base</th><th class="n">what-if</th><th class="n">change</th></tr>${rows}</table>` : ''}
+    ${rows ? `<table class="mini"><tr><th>${blk ? 'measure (your testbench)' : 'metric (ps)'}</th><th class="n">base</th><th class="n">what-if</th><th class="n">change</th></tr>${rows}</table>` : ''}
     ${imgs ? `<div class="thumbs">${imgs}</div>` : ''}
     ${x.page ? `<div><a href="${fileUrl(x.page)}" target="_blank">open the full page</a></div>` : ''}</div>`;
 }
 
 function casesSnapshot(x) {
   const keys = [];
-  for (const c of x.cases) for (const k of Object.keys(c.metrics || {})) if (/(delay|slew)_ps$/.test(k) && !keys.includes(k)) keys.push(k);
+  const blk = x.event === 'block' || x.cases.some((c) => c.event === 'block');
+  for (const c of x.cases) for (const k of Object.keys(c.metrics || {})) if ((blk || /(delay|slew)_ps$/.test(k)) && !keys.includes(k)) keys.push(k);
   keys.sort((a, b) => /delay/.test(b) - /delay/.test(a));
-  const pc = (v) => (v && v[0] ? 100 * (v[1] - v[0]) / v[0] : null);
+  const pc = (v) => (v && v[0] ? 100 * (v[1] - v[0]) / Math.abs(v[0]) : null);
   const cell = (v) => { const p = pc(v); return p === null ? '<td></td>'
     : `<td class="n" style="color:${p > 0.05 ? 'var(--red)' : p < -0.05 ? 'var(--good)' : 'inherit'}">${p >= 0 ? '+' : ''}${p.toFixed(2)} %</td>`; };
   const rows = x.cases.map((c, i) => `<tr><td>${i + 1}</td><td><b>${esc(c.label)}</b></td>
@@ -756,7 +887,8 @@ async function renderWhatif(cfg, keepPaste) {
         scope: 0", no simulation. <b>Simulate</b> runs it as written; the file needs <code>sim: true</code> (base vs what-if,
         same stimulus). Each call writes a page.</p>
       <div class="row" style="margin-top:0"><button class="sec" id="newchange">+ New change file (paste YAML)</button>
-        <span class="muted">or click a stage on the waterfall / in the Explain tab → "New what-if on this stage"</span></div>
+        <span class="muted">${isBlock(cfg) ? 'or click a stage in the Explain tab → "New what-if on this stage"; block mode: your testbench runs on base and changed netlists, the result is the change per measure'
+          : 'or click a stage on the waterfall / in the Explain tab → "New what-if on this stage"'}</span></div>
       <div id="wipaste"></div><div id="wisel"></div>
       <h3>Change files for this design <span class="muted" style="font-weight:400">(in <code>configs/whatif/</code>; click one)</span></h3>
       ${files.length ? rows : '<p class="muted">none yet</p>'}`) + `<div id="hist"></div>`;
@@ -847,7 +979,9 @@ function renderPrompt(cfg) {
       selected stages (reduced elements, layers)</label><label><input type="checkbox" id="ppoly" checked> and the polygon shape chain
       with node names</label></div>` : ''}
     <h3>Your request</h3>
-    <textarea class="req" id="preq" placeholder="${k === 'whatif' ? 'e.g. what if the M4 on stage 3 had 30 % less resistance, polygon level?'
+    <textarea class="req" id="preq" placeholder="${isBlock(cfg) ? (k === 'whatif' ? 'e.g. what if flip-flop XFV had 10 % weaker transistors? or: stage 4 with 30 % less M2 resistance'
+      : 'e.g. the same block with tol 0.1 and 0.3, start state credit 5c (your testbench stays as it is)')
+      : k === 'whatif' ? 'e.g. what if the M4 on stage 3 had 30 % less resistance, polygon level?'
       : 'e.g. the same design, event A42 instead of A41, at 0.7 V and 25 C'}">${esc(S.promptReq)}</textarea>
     <div class="row"><button class="btn" id="pbuild">Build the prompt</button>
       <label title="copy the prompt to the clipboard as soon as it is built"><input type="checkbox" id="pautocopy" ${S.autoCopy === false ? '' : 'checked'}> and copy</label>
