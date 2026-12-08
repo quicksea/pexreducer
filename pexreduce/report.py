@@ -94,6 +94,18 @@ class Page:
 REC: Optional[Page] = None
 
 
+def finite(x):
+    """x with every NaN / inf float as None (JSON has no NaN: a browser cannot parse it)"""
+    import math
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: finite(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [finite(v) for v in x]
+    return x
+
+
 def start(kind: str) -> Page:
     global REC
     REC = Page(kind)
@@ -185,9 +197,9 @@ def finish(argv: List[str], console: str, rc: int) -> Optional[Path]:
     with history_lock(d):                                 # parallel cases finish at the same time
         hist = d / 'history.json'
         H = json.loads(hist.read_text()) if hist.exists() else []
-        H.append(entry)
+        H.append(finite(entry))
         tmp = hist.with_name(f'history.json.{os.getpid()}')
-        tmp.write_text(json.dumps(H, indent=1))
+        tmp.write_text(json.dumps(finite(H), indent=1))   # NaN / inf -> null: valid JSON for the browser
         tmp.replace(hist)
         history_index(d, H)
     return page

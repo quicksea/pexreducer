@@ -504,8 +504,8 @@ def apply_devices(ckt, rules, units_of_rule, net_of) -> Tuple[Dict[str, Dict[str
 
 def _with_devices(ckt, dev_new):
     for d in ckt.devices:
-        for k, v in dev_new.get(d.name, {}).items():
-            d.params[k] = v
+        if d.name in dev_new:                             # params dicts are shared (ir.shared_params): replace
+            d.params = dict(d.params, **dev_new[d.name])
 
 
 def full_with_devices(ctx, dev_new, path: Path, inserts=None, base_dir='.') -> Path:
@@ -596,10 +596,13 @@ def _simulate(ctx, pairs, wd: Path, simdirs=None):
         return _simulate_block(ctx, pairs, wd, simdirs)
     saves = [ctx.ev.trigger_pin] + [x for o in ctx.sel.outputs for x in (o, o + '_far')]
     simdirs = simdirs or {}
+    import threading
+    locks = {Path(simdirs.get(t, wd / t)).resolve(): threading.Lock() for t, _, _ in pairs}
 
     def one(p):
         tag, nl, ini = p
-        return tag, R._sim(nl, ctx.ev, simdirs.get(tag, wd / tag), saves, ini)
+        with locks[Path(simdirs.get(tag, wd / tag)).resolve()]:   # tags sharing a folder run one at a time
+            return tag, R._sim(nl, ctx.ev, simdirs.get(tag, wd / tag), saves, ini)
 
     jobs = max(1, min(int(ctx.cfg['simulator'].get('jobs', 4)), len(pairs)))
     with ThreadPoolExecutor(max_workers=jobs) as ex:
@@ -613,6 +616,59 @@ def _simulate(ctx, pairs, wd: Path, simdirs=None):
     return out
 
 
+_SIMDIRS: dict = {}
+
+
+def _fail_reason(name: str, tag: str = 'whatif') -> str:
+    """block mode: why a .measure of the testbench failed on one simulation, in words: the node it waits for and the
+    range that node stayed in (a change that stops an edge: "WL0 never crosses 0.35 V: stays 0.00..0.00 V")"""
+    import re
+    from .sim import psf
+    from .sim import spectre as SP
+    tb, d = _SIMDIRS.get('_tb'), _SIMDIRS.get(tag)
+    if not tb or d is None:
+        return ''
+    try:
+        text = Path(tb).read_text(errors='replace')
+    except OSError:
+        return ''
+    m = re.search(r'(?im)^\s*\.meas(?:ure)?\s+tran\s+' + re.escape(name) + r'\b(.*)$', text)
+    if not m:
+        return ''
+    body = m.group(1)
+    tg = re.search(r'(?i)\btarg\s+v\(\s*([^)\s]+)\s*\)\s*val\s*=\s*([-+0-9.eE]+)', body) or \
+        re.search(r'(?i)\btrig\s+v\(\s*([^)\s]+)\s*\)\s*val\s*=\s*([-+0-9.eE]+)', body)
+    if not tg:
+        return ''
+    node, val = tg.group(1), float(tg.group(2))
+    def wave(dd):
+        raw = SP.tran_file(dd) if dd is not None else None
+        if raw is None:
+            return None, None
+        try:
+            w = psf.read_tran(raw, keep={node})
+        except OSError:
+            return None, None
+        return w.get('time'), w.get(node)
+    t, v = wave(d)
+    if not v:
+        return f'{node} is not saved in the simulation'
+    other = 'base' if tag == 'whatif' else 'whatif'      # the original (base) run, for comparison
+    t0, v0 = wave(_SIMDIRS.get(other))
+    ref = ''
+    if v0:
+        xs = [t0[i - 1] + (val - v0[i - 1]) / (v0[i] - v0[i - 1]) * (t0[i] - t0[i - 1])
+              for i in range(1, len(v0)) if (v0[i - 1] - val) * (v0[i] - val) < 0]
+        ref = (f'; {"in the original" if other == "base" else "in the what-if"} it goes {min(v0):.2f}..{max(v0):.2f} V'
+               + (f' and crosses {val:g} V {len(xs)}x, first at {xs[0] * 1e12:.1f} ps' if xs else ''))
+    lo, hi = min(v), max(v)
+    where = 'in the what-if' if tag == 'whatif' else 'in the original'
+    if not lo <= val <= hi:
+        return f'{node} never crosses {val:g} V {where}: it stays at {lo:.2f}..{hi:.2f} V{ref}'
+    n = sum(1 for i in range(1, len(v)) if (v[i - 1] - val) * (v[i] - val) < 0)
+    return f'{node} crosses {val:g} V {n}x {where}, not as the measure asks (rise / fall count){ref}'
+
+
 def _simulate_block(ctx, pairs, wd: Path, simdirs=None):
     """block mode: the user's testbench on each netlist ({NETLIST}), init as in the run; -> {tag: {measure: value}}"""
     from concurrent.futures import ThreadPoolExecutor
@@ -624,9 +680,16 @@ def _simulate_block(ctx, pairs, wd: Path, simdirs=None):
     simdirs = simdirs or {}
     has_dep = 'depends' in inspect.signature(SIM.run_testbench).parameters
 
+    import threading
+    locks = {Path(simdirs.get(t, wd / t)).resolve(): threading.Lock() for t, _, _ in pairs}
+
     def one(p):
         tag, nl, ini = p
         d = Path(simdirs.get(tag, wd / tag))
+        with locks[d.resolve()]:                         # tags sharing a folder (unchanged = base) run once
+            return _one(tag, nl, ini, d)
+
+    def _one(tag, nl, ini, d):
         name = BL._testbench(SIM, ctx.cfg, tag, str(nl), d, ini)
         if has_dep:
             SIM.run_testbench(d, name, depends=BL._depends(str(nl)))
@@ -634,6 +697,8 @@ def _simulate_block(ctx, pairs, wd: Path, simdirs=None):
             SIM.run_testbench(d, name)
         return tag, SIM.measures(d, name)
     jobs = max(1, min(int(ctx.cfg['simulator'].get('jobs', 4)), len(pairs)))
+    _SIMDIRS.clear()                                     # where each tag ran: a failed measure is explained from it
+    _SIMDIRS.update({t: Path(simdirs.get(t, wd / t)) for t, _, _ in pairs}, _tb=ctx.cfg.get('testbench'))
     try:
         with ThreadPoolExecutor(max_workers=jobs) as ex:
             done = dict(ex.map(one, pairs))
@@ -876,6 +941,9 @@ def _multi(args, cases) -> int:
                          'give it in every case (or in none: then it is a check)')
     simulate = all(sims) and not args.check
     cfg, events = load(args.config)
+    if cfg.get('mode') == 'internal':                   # the cut, as the block run its `run` made
+        from . import internal as I
+        cfg = I.block_cfg(cfg, cases[0][1].get('event'))
     ev = 'block' if cfg.get('mode') == 'block' else (cases[0][1].get('event') or events[0].name)
     report.set_run(cfg['output_dir'], ev)
     group = f"{_time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
@@ -926,30 +994,32 @@ def _multi(args, cases) -> int:
         _, rc, out, _ = done[k]
         m = re.search(r'(?m)^page: (.+)$', out)
         h = byp.get(Path(m.group(1)).name, {}) if m else {}
-        for mk in h.get('metrics', {}):
+        for mk in list(h.get('metrics', {})) + list(h.get('failed', {})):
             if mk not in keys and (cfg.get('mode') == 'block' or mk.endswith('delay_ps') or mk.endswith('slew_ps')):
                 keys.append(mk)
         err = '' if rc == 0 else next((ln for ln in reversed(out.splitlines()) if ln.strip()), '')
         cases_out.append(dict(label=labels[k - 1], page=h.get('page', ''), rc=rc, changes=h.get('changes', ''),
-                              headline=h.get('headline', '') or err, metrics=h.get('metrics', {})))
+                              headline=h.get('headline', '') or err, metrics=h.get('metrics', {}),
+                              failed=h.get('failed', {})))
     keys.sort(key=lambda s: not s.endswith('delay_ps'))          # delays first, in the order the cases report them
-    pct = lambda v: f'{100 * (v[1] - v[0]) / abs(v[0]):+.2f}%' if v and v[0] and v[1] is not None else ''
+    pct0 = lambda v: f'{100 * (v[1] - v[0]) / abs(v[0]):+.2f}%' if v and v[0] and v[1] is not None else ''
+    pct = lambda c, mk: 'failed' if mk in (c.get('failed') or {}) else pct0(c['metrics'].get(mk))   # else blank
     for k, c in enumerate(cases_out, 1):
         rows.append([k, c['label'], c['changes'] if c['rc'] == 0 else 'FAILED: ' + c['headline']]
-                    + [pct(c['metrics'].get(mk)) for mk in keys]
+                    + [pct(c, mk) for mk in keys]
                     + [report.link(c['page'], 'open') if c['page'] else ''])
     print(f"\n=== summary: {n} cases ===")
     w = max(len(lb) for lb in labels)
     print('  ' + f"{'case':{w}s}  " + '  '.join(f'{mk:>22s}' for mk in keys))
     for c in cases_out:
-        print('  ' + f"{c['label']:{w}s}  " + ('  '.join(f'{pct(c["metrics"].get(mk)):>22s}' for mk in keys)
+        print('  ' + f"{c['label']:{w}s}  " + ('  '.join(f'{pct(c, mk):>22s}' for mk in keys)
                                               if c['rc'] == 0 else 'FAILED: ' + c['headline']))
     report.table('Cases (change vs base, each case simulated on its own)', ['#', 'case', 'change'] + keys + ['page'],
                  rows, 'each case has its own page (drawings, element tables, waveforms)')
     if report.REC is not None:
         report.REC.extra.update(group_id=group, cases=cases_out)
         if keys:
-            report.REC.headline = f'{keys[0]}: ' + ', '.join(f"{c['label']} {pct(c['metrics'].get(keys[0])) or 'failed'}"
+            report.REC.headline = f'{keys[0]}: ' + ', '.join(f"{c['label']} {pct(c, keys[0]) or 'failed'}"
                                                               for c in cases_out)
     return 0 if all(c['rc'] == 0 for c in cases_out) else 1
 
@@ -1180,15 +1250,15 @@ def _block_waves(ctx, lv, units, wd: Path) -> dict:
     what-if (orange, dashed) from the two runs of your testbench -> waves_compare.svg; scope nets that stay put"""
     from html import escape
     from .emit import waves as W
-    from .sim import psf
+    from .sim import psf, spectre
     level = 'polygon' if lv.mode == 'polygon' else f'tol{ctx.tol}'
     dirs = [wd.parent / f'_base_{level}' / 'sim', wd / 'whatif']
     raws = []
     for d in dirs:
-        r = sorted(f for f in (d / 'raw').glob('*.tran*') if f.is_file()) if (d / 'raw').is_dir() else []
-        if not r:
+        r = spectre.tran_file(d)                         # the newest result (an old one may sit beside it)
+        if r is None:
             return {}
-        raws.append(r[0])
+        raws.append(r)
     from .block import MAX_WAVE_BYTES
     if any(r.stat().st_size > MAX_WAVE_BYTES for r in raws):
         print('  waveform comparison skipped: the waveform files are over 1 GB (save fewer nets in the testbench)')
@@ -1305,12 +1375,22 @@ def _report_sim(res, label, record='main', why=''):
     pcs = {}
     blk = _BLOCK_UNITS[0]
     from .report import _si
-    fv = (lambda v: 'failed' if v is None else _si(v)) if blk else (lambda v: f'{v:.2f} ps')
+    fv = (lambda v: 'failed' if v is None else _si(v)) if blk else \
+        (lambda v: 'failed' if v is None else f'{v:.2f} ps')
+    failed = {}
+    import math
     for k in res['base']:
         b, w = res['base'][k], res['whatif'].get(k)
+        b = None if isinstance(b, float) and not math.isfinite(b) else b    # event mode: NaN = no crossing
+        w = None if isinstance(w, float) and not math.isfinite(w) else w
         if b is None or w is None:
-            print(f'    {k:22s} {fv(b):>9s} -> {fv(w):>9s}  (measure failed)')
-            rows.append([k, fv(b), fv(w), 'failed'])
+            side = 'the what-if' if b is not None else 'the original'
+            why_k = (_fail_reason(k, 'whatif' if b is not None else 'base') if blk else
+                     f'no 50 % crossing in {side} (the change stops this edge, or it leaves the window)') \
+                or 'measure failed'
+            failed[k] = [b, why_k]
+            print(f'    {k:22s} {fv(b):>9s} -> {fv(w):>9s}  ({why_k})')
+            rows.append([k, fv(b), fv(w), f'failed: {why_k}'])
             continue
         pc = 100 * (w - b) / abs(b) if b else 0.0
         pcs[k] = pc
@@ -1321,15 +1401,24 @@ def _report_sim(res, label, record='main', why=''):
                  'every metric is listed; 0.00 % = no change at this resolution')
     if report.REC is not None and record == 'main':
         report.REC.metrics = {k: (res['base'][k], res['whatif'][k]) for k in pcs}
+        if failed:                                       # kept apart: metrics are (base, new) numbers only
+            report.REC.extra['failed'] = failed
+        fh = ''
+        if failed:                                       # first: a change that stops an edge is the main result
+            import re as _re
+            nodes = sorted({m.group(1) for v in failed.values() for m in [_re.match(r'(\S+) never crosses', v[1] or '')] if m})
+            fh = (f"{len(failed)} measure{'s' if len(failed) > 1 else ''} failed in the what-if"
+                  + (f" ({', '.join(nodes[:3])} never switch{'es' if len(nodes) == 1 else ''})" if nodes else '') + '; ')
         delays = [k for k in pcs if 'delay' in k] or list(pcs)
         if not delays:
-            report.REC.headline = 'every measure failed'
+            report.REC.headline = fh + 'every measure failed' if not fh else fh.rstrip('; ')
             return
         k1 = max(delays, key=lambda k: abs(pcs[k]))
         if blk:
             k1 = max(pcs, key=lambda k: abs(pcs[k]))
             if abs(pcs[k1]) < 0.01:
-                report.REC.headline = (f'every measure unchanged (+0.00%, {len(pcs)} measures)'
+                report.REC.headline = (fh + (f'every other measure unchanged (+0.00%, {len(pcs)} measures)' if fh else
+                                             f'every measure unchanged (+0.00%, {len(pcs)} measures)')
                                        + (f'; {why}' if why else ''))
                 if why:
                     print(f'  note: {why}')
@@ -1341,7 +1430,7 @@ def _report_sim(res, label, record='main', why=''):
         if slews:
             k2 = max(slews, key=lambda k: abs(pcs[k]))
             h += f'; largest slew change {k2} {pcs[k2]:+.2f}%'
-        report.REC.headline = h
+        report.REC.headline = fh + h
     elif report.REC is not None and record == 'full':
         report.REC.headline += '; full DSPF: ' + ', '.join(
             f'{k} {pcs[k]:+.2f}%' for k in list(pcs)[:2])
@@ -1349,19 +1438,22 @@ def _report_sim(res, label, record='main', why=''):
 
 def _report_each(res, units):
     from . import report
+    import math
+    ok = lambda v: v is not None and not (isinstance(v, float) and not math.isfinite(v))
     keys = [k for k in res['base'] if k.endswith('delay_ps')] or list(res['base'])
-    keys = [k for k in keys if all(res[t].get(k) is not None for t in res) and res['base'][k]]   # failed / zero: skip
-    moved = lambda m: any(abs(res[t][m] - res['base'][m]) > 1e-4 * abs(res['base'][m])
-                          for t in res if t != 'base')
+    keys = [k for k in keys if ok(res['base'][k]) and res['base'][k]]          # no base value: nothing to compare
+    pc = lambda t, m: (100 * (res[t][m] - res['base'][m]) / res['base'][m]) if ok(res[t].get(m)) else None
+    moved = lambda m: any(pc(t, m) is None or abs(pc(t, m)) > 1e-2 for t in res if t != 'base')
     keys = [m for m in keys if moved(m)] or keys[:2]
     print('  each scope unit alone (delay change vs base):')
     head = ['unit'] + keys
+    fmt = lambda v: 'failed' if v is None else f'{v:+.3f}%'            # a measure that failed: said, not dropped
     rows = []
     for k, u in enumerate(units, 1):
-        r = res[f'each{k}']
-        rows.append([u['label']] + [f'{100 * (r[m] - res["base"][m]) / res["base"][m]:+.3f}%' for m in keys])
-    rows.append(['sum of units'] + [f'{sum(100 * (res[f"each{k}"][m] - res["base"][m]) / res["base"][m] for k in range(1, len(units) + 1)):+.3f}%' for m in keys])
-    rows.append(['all together'] + [f'{100 * (res["whatif"][m] - res["base"][m]) / res["base"][m]:+.3f}%' for m in keys])
+        rows.append([u['label']] + [fmt(pc(f'each{k}', m)) for m in keys])
+    sums = [[pc(f'each{k}', m) for k in range(1, len(units) + 1)] for m in keys]
+    rows.append(['sum of units'] + [fmt(None if any(v is None for v in xs) else sum(xs)) for xs in sums])
+    rows.append(['all together'] + [fmt(pc('whatif', m)) for m in keys])
     for r in rows:
         print('    ' + f'{r[0]:28s} ' + '  '.join(f'{m.replace("_ps", "")} {v}' for m, v in zip(keys, r[1:])))
     report.table('Each unit alone vs all together', head, rows,

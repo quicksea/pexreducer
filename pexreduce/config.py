@@ -29,7 +29,10 @@ DEFAULTS = {
     'loads': {'file': None, 'map': {}},
     'outputs': 'auto',
     'reduce': {'lossless': True, 'tol': [0.3], 'r_floor': 0,
-               'engine': 'memory',          # the whole DSPF in memory (the only engine in this release)
+               'engine': 'auto',            # auto | memory (whole DSPF in memory) | stream (one net at a time, block mode)
+               'provenance': 'auto',        # stream engine: false = not stored (blocks.json, state); explain rebuilds it per net
+               'jobs': 'auto',              # stream engine: processes for pass 2 (auto: from free cores + memory); same netlists
+               'reuse': True,               # netlists built before with the same inputs + settings: used again (netcache.py)
                'coupling': {'explicit_between_toggling': True, 'cross_instance_ground_below': '10a'},
                'loads': 'keep_gates'},
     'discovery': {'toggle': 0.5, 'settle': 0.1, 'settle_window': '200p', 'reuse': True},
@@ -42,7 +45,9 @@ DEFAULTS = {
              'polygon': True,                      # also write (and verify) the polygon-level netlist: one R per layer shape
              'schematic': {'enable': True,         # SVG/HTML drawings (pure Python): reduced netlist per tol
                            'level': 'gate',        # gate | transistor (adds one SVG per cell instance)
-                           'prelayout': True},     # also the pre-layout CDL drawing per event
+                           'prelayout': True,      # also the pre-layout CDL drawing per event
+                           'flips': {'still': 0, 'hot': '50%'}},   # GUI colours by 50 % crossings in the run: blue
+                                                   # <= still, red >= hot (a count or % of the largest), black between
              'canvas': {'enable': False,           # gate-level drawing from CDL + reduced netlist (needs the CDL)
                         'level': 'gate',           # gate | transistor (adds one transistor-level document per cell)
                         'detail': 'block',         # block: per-net C_near / R / C_far
@@ -57,6 +62,7 @@ DEFAULTS = {
     'init': {},                     # {mode: nodeset|ic, nets: {...}, bistable: {...}}
     'output_dir': 'runs/{name}',
     'levels': None,                 # see LEVELS / resolve_levels
+    'monitor': [],                  # nodes / pins whose waveform is saved and compared on every level (monitor.py)
 }
 
 _BUS = re.compile(r'^(\w+)\[(\d+):(\d+)\]$')
@@ -118,7 +124,7 @@ def resolve_levels(raw: dict, cfg: dict, over: dict = None) -> dict:
     for k in lv:
         if lv[k]['sim']:
             lv[k]['netlist'] = True
-    if lv['cdl']['sim'] and not cfg['input'].get('cdl'):
+    if lv['cdl']['sim'] and not cfg['input'].get('cdl') and raw.get('mode') != 'internal':   # internal: the source's
         raise ValueError('levels.cdl.sim: the config has no input.cdl')
     return lv
 
@@ -155,6 +161,123 @@ def expand_pins(d: Dict) -> Dict[str, int]:
     return out
 
 
+STREAM_AUTO_BYTES = 200 * 1024 * 1024   # engine / provenance auto: a block-mode DSPF from this size on is "large"
+
+
+def _flips(f) -> dict:
+    """emit.schematic.flips: {still: N, hot: N or 'P%'} -> checked; the GUI colours the schematic by how often each
+    net crosses 50 % in the run: blue <= still, red >= hot, black between (a GUI setting: no netlist depends on it)"""
+    d = {'still': 0, 'hot': '50%'}
+    if f is None:
+        return d
+    if not isinstance(f, dict) or set(f) - {'still', 'hot'}:
+        raise ValueError(f"emit.schematic.flips: {{still: N, hot: N or 'P%'}}, got {f!r}")
+    d.update(f)
+    try:
+        d['still'] = int(d['still'])
+    except (TypeError, ValueError):
+        raise ValueError(f"emit.schematic.flips.still: a whole number of flips, got {d['still']!r}")
+    h = str(d['hot']).strip()
+    ok = (h.endswith('%') and h[:-1].replace('.', '', 1).isdigit() and 0 < float(h[:-1]) <= 100) or h.isdigit()
+    if not ok or d['still'] < 0:
+        raise ValueError(f"emit.schematic.flips: still >= 0, hot a count (e.g. 3) or a share of the largest count "
+                         f"(e.g. '50%'), got {f!r}")
+    d['hot'] = h if h.endswith('%') else int(h)
+    return d
+
+
+def resolve_engine(cfg: dict) -> Tuple[str, bool]:
+    """reduce.engine / reduce.provenance 'auto' -> a value. By the DSPF's size only (never by the machine): the
+    engine names the polygon caps, provenance fills blocks.json, so the same input must give the same files on every
+    machine. A large DSPF (>= STREAM_AUTO_BYTES), block or event mode: stream (block mode: provenance not stored);
+    else memory, stored. The machine sizes reduce.jobs only (stream._jobs)."""
+    r = cfg['reduce']
+    eng, prov = r.get('engine', 'auto'), r.get('provenance', 'auto')
+    try:
+        size = Path(cfg['input']['netlist']).stat().st_size
+    except (OSError, TypeError, KeyError):
+        size = 0
+    large = size >= STREAM_AUTO_BYTES
+    if eng == 'auto':
+        eng = 'stream' if (large and r.get('lossless', True)) else 'memory'
+    if prov == 'auto':                                   # not stored: block mode only (event mode always stores it)
+        prov = not (eng == 'stream' and large and cfg.get('mode') == 'block')
+    return eng, bool(prov)
+
+
+
+# ---------------------------------------------------------------- the keys of each mode
+# a run yaml holds the common keys plus its mode's; a key of the other mode, or an unknown one, is ignored with a
+# warning (so an older yaml still runs), and config.resolved.yaml lists only the mode's keys (prune()).
+_COMMON = ('name', 'mode', 'input', 'simulator', 'reduce', 'emit', 'levels', 'output_dir', 'init', 'verify',
+           'supplies', 'monitor', 'reuse_from')
+MODE_KEYS = {
+    'event': _COMMON + ('trigger', 'window', 'static', 'events', 'preamble', 'outputs', 'loads', 'discovery'),
+    'block': _COMMON + ('testbench', 'discovery'),
+    'internal': _COMMON + ('source', 'trigger', 'targets', 'window', 'boundary_stages', 'aggressors', 'events', 'discovery'),
+}
+_RED = ('lossless', 'tol', 'r_floor', 'engine', 'provenance', 'jobs', 'coupling', 'max_net_nodes', 'max_leaves', 'reuse')
+MODE_SUBKEYS = {
+    'event': {'verify': ('enable', 'reference', 'target', 'auto_tol', 'fail_exit_code', 'metrics'),
+              'discovery': ('toggle', 'settle', 'settle_window', 'reuse'),
+              'reduce': _RED + ('loads',)},
+    'block': {'verify': ('target', 'abs', 'fail_exit_code'),
+              'discovery': ('reuse',),
+              'reduce': _RED},
+    'internal': {'verify': ('target', 'abs', 'fail_exit_code'),
+                 'discovery': ('toggle', 'reuse'),
+                 'reduce': _RED},
+}
+_WHY = {('block', 'verify.measures'): 'block mode compares every .measure of the testbench; to drop one, remove it '
+                                      'from the testbench',
+        ('block', 'verify.metrics'): 'block mode measures with the .measure lines of the testbench',
+        ('event', 'testbench'): 'event mode writes its own testbench from trigger: / events:',
+        ('event', 'verify.abs'): 'event mode compares delay / slew metrics relative to the full DSPF'}
+
+
+def check_keys(raw: dict, mode: str) -> List[str]:
+    """warnings for the keys of a raw yaml that this mode does not read"""
+    import difflib
+    out = []
+    other = 'block' if mode == 'event' else 'event'
+
+    def say(key, known, other_known):
+        if (mode, key) in _WHY:
+            out.append(f'{key} ignored: {_WHY[(mode, key)]}')
+        elif key.split('.')[-1] in other_known:
+            out.append(f'{key} ignored: a mode: {other} key (this file is mode: {mode})')
+        else:
+            near = difflib.get_close_matches(key.split('.')[-1], known, 1)
+            out.append(f'{key} ignored: unknown key' + (f' (did you mean {near[0]}?)' if near else ''))
+    for k in raw or {}:
+        if k not in MODE_KEYS[mode]:
+            say(str(k), MODE_KEYS[mode], MODE_KEYS[other])
+        elif k in MODE_SUBKEYS[mode] and isinstance(raw[k], dict):
+            for k2 in raw[k]:
+                if k2 not in MODE_SUBKEYS[mode][k]:
+                    say(f'{k}.{k2}', MODE_SUBKEYS[mode][k], MODE_SUBKEYS[other].get(k, ()))
+    return out
+
+
+def prune(cfg: dict) -> dict:
+    """the resolved config with only the keys its mode reads (what config.resolved.yaml shows)"""
+    import copy
+    mode = cfg.get('mode', 'event')
+    out = {k: copy.deepcopy(v) for k, v in cfg.items() if k in MODE_KEYS[mode]}
+    if cfg.get('monitor_instance'):
+        out['monitor'] = dict(instance=cfg['monitor_instance'], nodes=list(cfg.get('monitor') or []))
+    for k, sub in MODE_SUBKEYS[mode].items():
+        if isinstance(out.get(k), dict):
+            out[k] = {k2: v for k2, v in out[k].items() if k2 in sub}
+    if mode == 'block':
+        if isinstance(out.get('levels'), dict):
+            out['levels'] = {k: v for k, v in out['levels'].items() if k not in ('pathcut', 'pi')}
+        em = out.get('emit')
+        if isinstance(em, dict):
+            out['emit'] = {k: v for k, v in em.items() if k in ('schematic', 'waves')}
+    return out
+
+
 def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
     import yaml
     path = Path(path).resolve()
@@ -163,6 +286,7 @@ def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
     overrides = dict(overrides or {})
     lv_over = overrides.pop('levels', None)
     cfg = _merge(DEFAULTS, raw)
+    cfg['_raw'] = raw                                    # as written (event netlist reuse: exact yaml)
     cfg = _merge(cfg, overrides)
     rel = lambda p: None if p is None else str((base / p).resolve()) if not Path(p).is_absolute() else p
     inp = cfg['input']
@@ -174,19 +298,54 @@ def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
         import os
         cfg['simulator']['path'] = os.path.normpath(os.path.join(str(base), str(sp)))
     cfg['loads']['file'] = rel(cfg['loads'].get('file'))
+    # other folders to search for netlists / simulations to reuse (reuse_from, simulator.reuse_from): searched only
+    # when the run asks for it (--reuse-from / the GUI checkbox "also search other folders"; reuse_external)
+    rf = cfg.get('reuse_from') or []
+    rf = (rf if isinstance(rf, list) else [rf]) + list((cfg['simulator'].get('reuse_from') or []) if isinstance(
+        cfg['simulator'].get('reuse_from'), list) else ([cfg['simulator']['reuse_from']] if cfg['simulator'].get('reuse_from') else []))
+    cfg['reuse_from'] = [rel(str(x)) for x in rf] + [str(Path(x).resolve()) for x in overrides.get('reuse_from_cli') or []]
+    cfg['reuse_external'] = bool(overrides.get('reuse_external') or overrides.get('reuse_from_cli'))
     cfg['output_dir'] = rel(cfg['output_dir'].format(name=cfg['name']))
     if not isinstance(cfg['reduce']['tol'], list):
         cfg['reduce']['tol'] = [cfg['reduce']['tol']]
     cfg['levels'] = resolve_levels(raw, cfg, lv_over)
-    eng = cfg['reduce'].get('engine', 'memory')
-    if eng != 'memory':
-        raise ValueError(f"reduce.engine: only memory in this release, got {eng!r}")
-    if eng != 'memory' and cfg.get('mode', 'event') != 'block':
-        raise ValueError(f'reduce.engine: {eng} is for mode: block (event mode cuts one path out of the netlist)')
+    mode = cfg.get('mode', 'event')
+    if mode not in ('event', 'block', 'internal'):
+        raise ValueError(f"mode must be event, block or internal, got {mode!r}")
+    from . import monitor as MON
+    cfg['monitor_instance'], cfg['monitor'] = MON.parse(cfg.get('monitor'))
+    cfg['monitor_given'] = 'monitor' in raw              # block mode, not given: the .measure nodes (monitor.py)
+    kw = check_keys(raw, mode)
+    if kw:
+        cfg.setdefault('config_warnings', []).extend(kw)
+    eng = cfg['reduce'].get('engine', 'auto')
+    if eng not in ('auto', 'memory', 'stream'):
+        raise ValueError(f"reduce.engine must be auto, memory or stream, got {eng!r}")
+    cfg['reduce']['engine'], cfg['reduce']['provenance'] = eng, prov = resolve_engine(cfg)
+    sch = cfg['emit'].get('schematic')
+    if isinstance(sch, dict):
+        sch['flips'] = _flips(sch.get('flips'))
+    wv = cfg['emit'].get('waves')                          # block / internal: the waterfall from the full-DSPF run
+    if wv is not None:
+        try:
+            ok = isinstance(wv, dict) and set(wv) <= {'max_gb'} and float(wv.get('max_gb', 1)) >= 0
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            raise ValueError(f'emit.waves: {{max_gb: N}} (largest waveform file read for the charts, GB; 0 = off), '
+                             f'got {wv!r}')
+    eng = cfg['reduce']['engine']
     if eng == 'stream' and not cfg['reduce']['lossless']:
         raise ValueError('reduce.engine: stream needs reduce.lossless: true')
+    if not prov and eng != 'stream':
+        raise ValueError('reduce.provenance: false needs reduce.engine: stream (explain rebuilds it per net from the DSPF)')
+    j = cfg['reduce'].get('jobs', 'auto')
+    if j != 'auto' and (isinstance(j, bool) or not isinstance(j, int) or j < 1):
+        raise ValueError(f"reduce.jobs: {j!r}: 'auto' or a whole number >= 1")
     if cfg.get('mode', 'event') == 'block':
         return _block(cfg, raw, rel), []
+    if cfg.get('mode') == 'internal':
+        return _internal(cfg, raw, rel, lv_over), []
     if cfg.get('mode', 'event') != 'event':
         raise ValueError(f"mode must be event or block, got {cfg.get('mode')!r}")
     cfg['static'] = expand_pins(cfg['static'])
@@ -276,10 +435,7 @@ def _block(cfg: dict, raw: dict, rel) -> dict:
     if not isinstance(ab, dict):
         raise ValueError('verify.abs: a mapping {measure name: absolute tolerance}, e.g. {vglitch: 5m}')
     v['abs'] = {str(k).lower(): spice_value(str(x)) for k, x in ab.items()}
-    ms = v.get('measures', 'all')
-    if ms != 'all' and not isinstance(ms, list):
-        raise ValueError("verify.measures: 'all' or a list of .measure names")
-    v['measures'] = ms if ms == 'all' else [str(m).lower() for m in ms]
+    v['measures'] = 'all'                                # every .measure of the testbench (verify.measures: gone)
     ini = cfg.get('init') or {}
     if ini:
         if not isinstance(ini, dict):
@@ -292,6 +448,101 @@ def _block(cfg: dict, raw: dict, rel) -> dict:
     sim = cfg['simulator']
     a = sim.get('args') or []
     sim['args'] = [str(x) for x in (a if isinstance(a, list) else str(a).split())]
+    return cfg
+
+
+def _aggressors(ag) -> dict:
+    """internal event: aggressors: {replay: true|false, min_cc: 0.01f} (or true / false); off by default"""
+    ag = ag or {}
+    if isinstance(ag, bool):
+        ag = {'replay': ag}
+    if not isinstance(ag, dict):
+        raise ValueError('aggressors: {replay: true, min_cc: 0.01f} (off by default)')
+    return dict(replay=bool(ag.get('replay', False)), min_cc=spice_value(str(ag.get('min_cc', '0'))))
+
+
+def _internal(cfg: dict, raw: dict, rel, lv_over=None) -> dict:
+    """internal event (internal.py): trigger + targets on nets inside a block, the event found in the simulation of a
+    mode: block config (source.config). events: [{name, trigger, targets, window}] runs several, one folder each."""
+    src = raw.get('source')
+    if isinstance(src, str):
+        src = {'config': src}
+    if not isinstance(src, dict) or not src.get('config'):
+        raise ValueError('mode: internal needs source: {config: <a block or event yaml>, level: dspf | reduced}')
+    src = dict(src)
+    src['config'] = rel(str(src['config']))
+    if not Path(src['config']).is_file():
+        raise ValueError(f"source.config: {src['config']} not found")
+    if src.get('event') is not None:                     # an event config as the source: which event (default first)
+        src['event'] = str(src['event'])
+    fr = str(src.get('full_reference', 'auto')).lower()
+    if fr not in ('auto', 'true', 'false', 'yes', 'no', 'on', 'off'):
+        raise ValueError(f"source.full_reference must be auto, true or false, got {src.get('full_reference')!r}")
+    src['full_reference'] = {'yes': 'true', 'on': 'true', 'no': 'false', 'off': 'false'}.get(fr, fr)
+    src['level'] = str(src.get('level', 'dspf'))
+    if src['level'] not in ('dspf', 'reduced'):
+        raise ValueError(f"source.level must be dspf or reduced, got {src['level']!r}")
+    cfg['source'] = src
+    evs = cfg.get('events') or raw.get('events') or [     # cfg: --events has picked some (overrides)
+        dict(name=cfg['name'], trigger=raw.get('trigger'), targets=raw.get('targets'), window=raw.get('window', cfg['window']))]
+    out = []
+    for e in evs:
+        tr, tg = e.get('trigger') or raw.get('trigger'), e.get('targets') or raw.get('targets')
+        if not isinstance(tr, dict) or not tr.get('net'):
+            raise ValueError('trigger: needs net (a net inside the block), e.g. {net: CD, edge: rise, nth: 1}')
+        if tr.get('edge', 'rise') not in ('rise', 'fall'):
+            raise ValueError(f"trigger.edge must be rise or fall, got {tr.get('edge')!r}")
+        if int(tr.get('nth', 1)) < 1:
+            raise ValueError('trigger.nth: 1 = the first edge')
+        w = tr.get('window')
+        if w is not None and (not isinstance(w, list) or len(w) != 2):
+            raise ValueError('trigger.window: [from, to], e.g. [1n, 2n]')
+        tg = [tg] if isinstance(tg, str) else list(tg or [])
+        if not tg:
+            raise ValueError('targets: the nets inside the block whose response is checked, e.g. [N0P]')
+        d = dict(name=str(e.get('name', cfg['name'])), trigger=dict(tr), targets=[str(x) for x in tg],
+                 window=str(e.get('window', raw.get('window', cfg['window']))))
+        for k in ('boundary_stages', 'monitor', 'aggressors'):   # per-event overrides
+            if k in e:
+                d[k] = e[k]
+        out.append(d)
+    cfg['events'] = out
+    cfg['trigger'], cfg['targets'], cfg['window'] = out[0]['trigger'], out[0]['targets'], out[0]['window']
+    b = raw.get('boundary_stages', 0)
+    if isinstance(b, bool) or not isinstance(b, int) or b < 0:
+        raise ValueError('boundary_stages: 0 (the trigger net is driven by the replay) or 1, 2, ... driver stages')
+    cfg['boundary_stages'] = b
+    cfg['aggressors'] = _aggressors(raw.get('aggressors'))
+    from . import monitor as MON
+    for e in cfg['events']:
+        if 'aggressors' in e:
+            e['aggressors'] = _aggressors(e['aggressors'])
+        if 'monitor' in e:                               # as the top-level monitor: a name, a list or {nodes: [...]}
+            e['monitor'] = MON.parse(e['monitor'])[1]    # (the cut's instance is the tool's own XDUT)
+    cfg['levels']['pathcut'] = {'netlist': False, 'sim': False}   # the cut is the path: no path cut of it
+    if 'pi' not in (raw.get('levels') or {}) and 'pi' not in (lv_over or {}):   # pi: only when selected (info)
+        cfg['levels']['pi'] = {'netlist': False, 'sim': False}
+    elif cfg['levels']['pi'].get('netlist') or cfg['levels']['pi'].get('sim'):
+        cfg['levels']['pi'] = {'netlist': True, 'sim': True}
+    nosim = bool(lv_over) and not any((v or {}).get('sim') for v in lv_over.values())   # --sim none / --no-verify
+    cfg['levels']['dspf'] = {'netlist': True, 'sim': not nosim}    # the cut DSPF: the reference of every level
+    if nosim:
+        for k in cfg['levels']:
+            cfg['levels'][k]['sim'] = False
+    if 'cdl' not in (raw.get('levels') or {}) and 'cdl' not in (lv_over or {}):   # cdl: only when selected
+        cfg['levels']['cdl'] = {'netlist': False, 'sim': False}
+    if cfg['levels']['cdl']['sim']:
+        import yaml
+        try:
+            has = yaml.safe_load(Path(src['config']).read_text()).get('input', {}).get('cdl')
+        except Exception:
+            has = None
+        if not has:
+            raise ValueError('levels.cdl.sim: the source config has no input.cdl')
+    v = cfg['verify']
+    ab = v.get('abs') or {}
+    v['abs'] = {str(k).lower(): spice_value(str(x)) for k, x in ab.items()} if isinstance(ab, dict) else {}
+    v['measures'] = 'all'
     return cfg
 
 

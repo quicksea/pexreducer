@@ -29,6 +29,15 @@ level, and each measure is compared with the full DSPF; an optional start state 
 FSM (`configs/vendfsm_block_tt0p5v_0c.yaml`): polygon 0.001 %, reduced 0.496 % (R 2783 → 107). Gate-level schematic (a hierarchical CDL: one page per subckt), explain and what-if work on
 the whole block too. See `docs/BLOCK_MODE.md`.
 
+**Internal events** (`mode: internal`): from a net inside a block to others (`trigger.net: XFV/CLKN`,
+`targets: [VEND]`), with the full RC of that path only. The block run is the source; the tool finds the stages
+between the two, cuts them out and replays the boundary from the block run's simulation. Each level is shown
+against the cut's DSPF and the full DSPF before the cut. Demo: `configs/vendfsm_int_clkn_vend_tt0p5v_0c.yaml`:
+cut 0.183 %, reduced total 0.236 %.
+
+**Large DSPFs**: `reduce.engine: stream` (automatic from 200 MiB) reads the DSPF one net at a time; `pexreduce check`
+prints the memory plan for this machine. What changed in each version: `CHANGELOG.md`.
+
 ## Start here: the GUI
 ```bash
 pip install -r requirements.txt
@@ -100,6 +109,8 @@ subckts in `inserts/` are further examples.
   With all R and C removed this is worth up to 0.8 % (adder tree, 88 of 264 transistors); with the wiring it is
   inside the level's error above.
 - One moving input per event; other inputs must settle before the trigger (see `docs/EVENT_AND_COUPLING.md`).
+- Internal events: tested on VENDFSM and DFF chains; on a large DSPF (the MAC arrays) the full flow is still to be
+  proven. The cut's error has a floor set by how finely the source simulation stores its edges (a run note says so).
 - Init nets mapped to CDL names (CDL simulation) are not covered by the demo.
 
 ## Documents
@@ -107,7 +118,8 @@ subckts in `inserts/` are further examples.
   issues. Open it in a browser; arrow keys to page, `P` to print to PDF.
 - `docs/HANDOFF.md`: for the next developer or LLM session: rules, layout, regression numbers, open work.
 - `docs/BLOCK_MODE.md`: block mode: config, testbench, what it writes, schematic / explain / what-if on a whole
-  block, the reduced level, measured results.
+  block, the reduced level, large DSPFs (stream engine), internal events, measured results.
+- `CHANGELOG.md`: what changed in each version.
 - `docs/EVENT_AND_COUPLING.md`: how an event is treated (trigger, outputs, static and preamble pins, couplings).
 - `docs/pexreduce_gui_deck.html`: the GUI walkthrough with screenshots.
 - `docs/CLI_GUIDE.md`: every command, config key and change-file key; what a run writes.

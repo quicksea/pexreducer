@@ -144,11 +144,56 @@ def _sim(netlist, ev, wd, saves, init_nodes=None):
     return wf, bad
 
 
+def _monitor_nodes(cfg, ckt, sel, nets, npaths, tasks, log) -> dict:
+    """monitor: -> {level: {name: saved node}}: the name's pin (monitor.anchor) on each level's netlist, XDUT.<path>
+    (a port: itself); the CDL: the pin's net in the CDL hierarchy"""
+    names = cfg.get('monitor') or []
+    if not names:
+        return {}
+    from . import monitor as MON
+    kept = sel.path_devices | sel.load_devices
+    anc = {n: MON.anchor(n, ckt.devices, ckt.net_of, ckt.ports, among=kept) for n in names}
+    miss = [n for n, a in anc.items() if a is None]
+    if miss:
+        log(f"   monitor: not on the kept path / load devices or not in the DSPF: {', '.join(miss)}")
+    ports = {p.upper() for p in ckt.ports}
+    out = {}
+    for k in tasks:
+        if k == 'cdl':
+            from .gui import lookup as LK
+            subs = LK._cached(Path(cfg['input']['cdl']), LK._cdl)
+            got = {}
+            for n, a in anc.items():
+                if a is None:
+                    continue
+                net = a[1] if a[0] == 'port' else (ckt.net_of(MON.node(a, {d.name: d for d in ckt.devices})) or '')
+                c = LK.cdl_net(subs, cfg['input'].get('top') or '', net) if (subs and net) else ''
+                if c:
+                    got[n] = c if c.upper() in ports else f'XDUT.{c}'
+            out[k] = got
+            continue
+        circ = ckt if k == 'full' else nets[k][0]
+        by = {d.name: d for d in circ.devices}
+        paths = npaths.get(k) if (k not in ('full', 'pathcut', 'polygon', 'pi') and 'readable' in nets[k][1]) else None
+        got = {}
+        for n, a in anc.items():
+            nd = MON.node(a, by)
+            if nd is None:
+                continue
+            nd = paths.get(nd, nd) if paths else nd
+            got[n] = nd if nd.upper() in ports else f'XDUT.{nd}'
+        out[k] = got
+    return out
+
+
 def main(cfg_path, overrides=None, verify=None, log=print) -> int:
     cfg, events = C.load(cfg_path, overrides)
     if verify is False:                                  # --no-verify: same as --sim none
         for k in cfg['levels']:
             cfg['levels'][k]['sim'] = False
+    if cfg.get('mode') == 'internal':                    # trigger + targets inside a block (internal.py)
+        from . import internal
+        return internal.run(cfg, log=log)
     if cfg.get('mode') == 'block':                       # whole netlist + the user's testbench (block.py)
         from . import block
         return block.main(cfg, log=log)
@@ -161,14 +206,33 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
     out = Path(cfg['output_dir'])
     out.mkdir(parents=True, exist_ok=True)
     import yaml
-    (out / 'config.resolved.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False))
+    (out / 'config.resolved.yaml').write_text(yaml.safe_dump(C.prune(cfg), sort_keys=False))
     sim.REUSE = bool(cfg['discovery']['reuse'])
+    from .sim import reuse as REU
+    rr = set(cfg.get('rerun') or [])
+    rdirs = []
+    for e in events:
+        w = out / e.name
+        rdirs += ([w / 'full'] if 'dspf' in rr else []) + [w / k / 'sim' for k in ('pathcut', 'polygon', 'pi', 'cdl') if k in rr]
+        rdirs += [w / f'tol{float(t)}' / 'sim' for t in cfg['reduce']['tol']] if 'reduced' in rr else []
+    REU.setup(sim, cfg, rdirs, log)
     readable.CROSS_CC_GROUND = spice_value(str(cfg['reduce']['coupling']['cross_instance_ground_below']))
     t0 = time.time()
-    ckt = B.read_netlist(cfg)
-    clean = lossless.cleanup(ckt) if cfg['reduce']['lossless'] else ckt
+    stream_ev = cfg['reduce'].get('engine') == 'stream'
+    if stream_ev:                                        # the DSPF indexed; each event loads its path nets only
+        from . import stream as STM
+        ix = STM.open_index(cfg)
+        ckt, clean = STM.StreamCircuit(ix), None
+    else:
+        ckt = B.read_netlist(cfg)
+        clean = lossless.cleanup(ckt) if cfg['reduce']['lossless'] else ckt
     cinfo = CDL.read(cfg['input']['cdl'], cfg['input']['top']) if cfg['input']['cdl'] else None
-    log(f'read {Path(cfg["input"]["netlist"]).name}: {ckt.stats()}  ({time.time() - t0:.1f}s)')
+    log(f'read {Path(cfg["input"]["netlist"]).name}: {ckt.stats()}  ({time.time() - t0:.1f}s'
+        + (', reduce.engine stream: index only)' if stream_ev else ')'))
+    from . import stream as _STM
+    _pw = _STM.plan_lines(_STM.plan(cfg))[1]
+    if _pw:
+        log(f'   WARNING: {_pw}')
     tols = [float(x) for x in cfg['reduce']['tol']]
     for w in cfg.get('config_warnings') or []:
         log(f'warning: {w}')
@@ -228,82 +292,122 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
             continue
         REV['outputs'] = list(sel.outputs)
         step('discovery (ideal-wire simulation, cached)')
-        cut = P.cut(clean, sel, ev)
-        raw_cut = P.cut(ckt, sel, ev)
-        nets = {}
-        if LV['pathcut']['netlist']:                     # path cut: the path's full RC, nothing reduced yet
-            cmap = {}
-            for n, nd in raw_cut.nodes.items():
-                cmap.setdefault(nd.net, n)
-            cfile = spice.write(raw_cut, wd / 'pathcut' / f'{ev.name}_pathcut.sp', title=f'{ev.name} path cut')
-            nets['pathcut'] = (raw_cut, {'flat': cfile}, [(cmap[n], ev.level(v)) for n, v in init_nets.items() if n in cmap])
-        step('path cut')
-        if LV['polygon']['netlist']:                     # middle level: one R per layer shape, positions kept
-            from .reduce import polygon
-            pg = polygon.build(raw_cut)
-            pmap = {}
-            for n, nd in pg.nodes.items():
-                pmap.setdefault(nd.net, n)
-            pfile = spice.write(pg, wd / 'polygon' / f'{ev.name}_polygon.sp', title=f'{ev.name} polygon level')
-            nets['polygon'] = (pg, {'flat': pfile}, [(pmap[n], ev.level(v)) for n, v in init_nets.items() if n in pmap])
-            step('polygon level')
-        for tol in tols:
-            rep = []
-            red = netblock.compact(cut, sel.path_devices, tog, tol=tol, report=rep,
-                                   r_floor=float(cfg['reduce']['r_floor']),
-                                   keep_cc=bool(cfg['reduce']['coupling']['explicit_between_toggling']),
-                                   **netblock.limits(cfg, ev.supplies))
-            stem = f'{ev.name}_tol{tol}'
-            files = {}
-            nmap: dict = {}
-            if cfg['emit']['readable']:
-                files['readable'] = readable.write(red, wd / f'tol{tol}' / f'{stem}.sp', sel=sel, event=ev,
-                                                   toggling=tog, cdl=cinfo, blocks=rep, node_map=nmap,
-                                                   notes=[f'RC block tolerance {tol}', f'config {Path(cfg_path).name}'])
-            if cfg['emit']['flat'] or not files:
-                files['flat'] = spice.write(red, wd / f'tol{tol}' / f'{stem}_flat.sp', title=stem)
-                if not nmap:
-                    for n, nd in red.nodes.items():
-                        nmap.setdefault(nd.net, n)
-            # state init in the reduced netlist: same nets, mapped to their reduced node
-            red_init = [(nmap[n], ev.level(v)) for n, v in init_nets.items() if n in nmap]
-            nets[tol] = (red, files, red_init)
-            try:                                       # state for explain / whatif (loaded in ~1 s)
-                from . import state as ST
-                ST.save(cfg, ev.name, tol, ckt=ckt, cinfo=cinfo, sel=sel, tog=tog, red=red, rep=rep,
-                        pg=nets['polygon'][0] if 'polygon' in nets else polygon_for_state(raw_cut))
-            except Exception as e:
-                log(f'   state not saved ({e}); explain / whatif will rebuild it')
-            step(f'reduce tol {tol} + write')
-        if LV['pi']['netlist'] and tols:                 # simplest level: one C1-R-C2 per net, from the finest tol
-            try:
-                from .reduce import pi as PI
-                base_tol = min(tols)
-                red0 = nets[base_tol][0]
-                pick, pinfo = PI.for_reduced(red0, sel, ev, cinfo, tog)
-                pfile = spice.write(pick, wd / 'pi' / f'{ev.name}_pi.sp', title=f'{ev.name} pi level (from tol {base_tol})')
-                first = {}
-                for n_, nd in pick.nodes.items():
-                    first.setdefault(nd.net, n_)
-                pdrv = PI.node_map(pinfo)
-                pi_init = [(pdrv.get(n) or first[n], ev.level(v)) for n, v in init_nets.items() if (pdrv.get(n) or first.get(n))]
-                nets['pi'] = (pick, {'flat': pfile}, pi_init)
-                kept = [i for i in pinfo if 'kept' in i]
-                log(f'   pi level: {len(pinfo) - len(kept)} nets as C1-R-C2'
-                    + (f"; kept as reduced: {', '.join(i['net'] + ' (' + i['kept'] + ')' for i in kept[:4])}" if kept else ''))
-                step('pi level')
-            except Exception as e:
-                log(f'   pi level skipped ({type(e).__name__}: {e})')
+        if stream_ev:                                    # the kept nets, their coupled nets, the init nets
+            kn = P.keep_nets(ckt, sel, ev)
+            full = STM.load_sorted(ix, set(kn) | set(init_nets) | set(STM.coupled_nets(ix, kn)))
+            ev_clean = lossless.cleanup(full) if cfg['reduce']['lossless'] else full
+            log(f'   stream: {len(kn)} kept nets loaded (+ coupled / init nets: {len(full.res)} R, '
+                f'{len(full.caps)} C in memory)')
+        else:
+            full, ev_clean = ckt, clean
+        from . import netcache as NC                     # netlists built before with the same inputs + settings
+        nkey = NC.key(cfg, 'event', next((e for e in cfg.get('events') or [] if str(e.get('name')) == ev.name),
+                                         ev.name))
+        nsrc = NC.find(cfg, wd, nkey, 'netlists' in rr, log)
+        if nsrc is not None:
+            obj = NC.use(nsrc, wd, nkey)
+            nets = {k: (c, {kk: wd / vv for kk, vv in f.items()}, ini) for k, (c, f, ini) in obj['nets'].items()}
+            npaths = obj['npaths']
+            raw_nets = set(obj['raw_nets'])
+            log('   netlists reused (same inputs + settings, not built again' +
+                (f'; linked from {nsrc}' if Path(nsrc).resolve() != wd.resolve() else '') +
+                '; --rerun netlists builds them)')
+            step('netlists reused')
+        else:
+            NC.unlink_links(wd)
+            cut = P.cut(ev_clean, sel, ev)
+            raw_cut = P.cut(full, sel, ev)
+            nets = {}
+            npaths: dict = {}                                # tol -> {flat node: its path in the readable netlist}
+            if LV['pathcut']['netlist']:                     # path cut: the path's full RC, nothing reduced yet
+                cmap = {}
+                for n, nd in raw_cut.nodes.items():
+                    cmap.setdefault(nd.net, n)
+                cfile = spice.write(raw_cut, wd / 'pathcut' / f'{ev.name}_pathcut.sp', title=f'{ev.name} path cut')
+                nets['pathcut'] = (raw_cut, {'flat': cfile}, [(cmap[n], ev.level(v)) for n, v in init_nets.items() if n in cmap])
+            step('path cut')
+            if LV['polygon']['netlist']:                     # middle level: one R per layer shape, positions kept
+                from .reduce import polygon
+                pg = polygon.build(raw_cut)
+                pmap = {}
+                for n, nd in pg.nodes.items():
+                    pmap.setdefault(nd.net, n)
+                pfile = spice.write(pg, wd / 'polygon' / f'{ev.name}_polygon.sp', title=f'{ev.name} polygon level')
+                nets['polygon'] = (pg, {'flat': pfile}, [(pmap[n], ev.level(v)) for n, v in init_nets.items() if n in pmap])
+                step('polygon level')
+            for tol in tols:
+                rep = []
+                red = netblock.compact(cut, sel.path_devices, tog, tol=tol, report=rep,
+                                       r_floor=float(cfg['reduce']['r_floor']),
+                                       keep_cc=bool(cfg['reduce']['coupling']['explicit_between_toggling']),
+                                       **netblock.limits(cfg, ev.supplies))
+                stem = f'{ev.name}_tol{tol}'
+                files = {}
+                nmap: dict = {}
+                if cfg['emit']['readable']:
+                    files['readable'] = readable.write(red, wd / f'tol{tol}' / f'{stem}.sp', sel=sel, event=ev,
+                                                       toggling=tog, cdl=cinfo, blocks=rep, node_map=nmap,
+                                                       node_paths=npaths.setdefault(tol, {}),
+                                                       notes=[f'RC block tolerance {tol}', f'config {Path(cfg_path).name}'])
+                if cfg['emit']['flat'] or not files:
+                    files['flat'] = spice.write(red, wd / f'tol{tol}' / f'{stem}_flat.sp', title=stem)
+                    if not nmap:
+                        for n, nd in red.nodes.items():
+                            nmap.setdefault(nd.net, n)
+                # state init in the reduced netlist: same nets, mapped to their reduced node
+                red_init = [(nmap[n], ev.level(v)) for n, v in init_nets.items() if n in nmap]
+                nets[tol] = (red, files, red_init)
+                try:                                       # state for explain / whatif (loaded in ~1 s)
+                    from . import state as ST
+                    ST.save(cfg, ev.name, tol, ckt=ckt, cinfo=cinfo, sel=sel, tog=tog, red=red, rep=rep,
+                            pg=nets['polygon'][0] if 'polygon' in nets else polygon_for_state(raw_cut))
+                except Exception as e:
+                    log(f'   state not saved ({e}); explain / whatif will rebuild it')
+                from .emit import pinmap                     # device pin -> node on each level
+                pinmap.write(wd / f'tol{tol}' / 'pin_map.csv', ckt.devices, red.devices,
+                             nets['polygon'][0].devices if 'polygon' in nets else None, ckt.net_of)
+                step(f'reduce tol {tol} + write')
+            if LV['pi']['netlist'] and tols:                 # simplest level: one C1-R-C2 per net, from the finest tol
+                try:
+                    from .reduce import pi as PI
+                    base_tol = min(tols)
+                    red0 = nets[base_tol][0]
+                    pick, pinfo = PI.for_reduced(red0, sel, ev, cinfo, tog)
+                    pfile = spice.write(pick, wd / 'pi' / f'{ev.name}_pi.sp', title=f'{ev.name} pi level (from tol {base_tol})')
+                    first = {}
+                    for n_, nd in pick.nodes.items():
+                        first.setdefault(nd.net, n_)
+                    pdrv = PI.node_map(pinfo)
+                    pi_init = [(pdrv.get(n) or first[n], ev.level(v)) for n, v in init_nets.items() if (pdrv.get(n) or first.get(n))]
+                    nets['pi'] = (pick, {'flat': pfile}, pi_init)
+                    kept = [i for i in pinfo if 'kept' in i]
+                    log(f'   pi level: {len(pinfo) - len(kept)} nets as C1-R-C2'
+                        + (f"; kept as reduced: {', '.join(i['net'] + ' (' + i['kept'] + ')' for i in kept[:4])}" if kept else ''))
+                    step('pi level')
+                except Exception as e:
+                    log(f'   pi level skipped ({type(e).__name__}: {e})')
+            raw_nets = set(raw_cut.nets)
+            if NC.enabled(cfg):
+                try:
+                    from . import state as ST
+                    files = [NC.rel(wd, f) for _c, fs, _i in nets.values() for f in fs.values()]
+                    for t in tols:
+                        files += [f'tol{t}/pin_map.csv', f'tol{t}/pin_map.sqlite', NC.rel(wd, ST.path(cfg, ev.name, t))]
+                    NC.save(wd, nkey, files, dict(
+                        nets={k: (c, {kk: NC.rel(wd, vv) for kk, vv in fs.items()}, ini) for k, (c, fs, ini) in nets.items()},
+                        npaths=npaths, raw_nets=sorted(raw_nets)))
+                except Exception as e:
+                    log(f'   warning: netlists not cached for reuse ({type(e).__name__}: {e})')
         # ---- verification (full reference + every tol, in parallel)
         picked = None
         try:                                           # path waterfall / neighbour charts: nodes to save in the full sim
             from .emit import waves
-            picked = waves.pick(ckt, sel, states, ev, set(raw_cut.nets))
+            picked = waves.pick(full, sel, states, ev, raw_nets)
         except Exception as e:
             log(f'   waveform charts skipped ({e})')
         if vcfg['enable']:
             saves = [ev.trigger_pin] + [x for o in sel.outputs for x in (o, o + '_far')]
-            full_init = [(INIT.dspf_node(ckt, n), ev.level(v)) for n, v in init_nets.items()]
+            full_init = [(INIT.dspf_node(full, n), ev.level(v)) for n, v in init_nets.items()]
             tasks = {'full': (cfg['input']['netlist'], wd / 'full', full_init)}
             for tol, (red, files, red_init) in nets.items():
                 if not LV[tol if tol in ('polygon', 'pathcut', 'pi') else 'reduced']['sim']:
@@ -315,13 +419,18 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
                 if unmapped:
                     log(f"   cdl: {len(unmapped)} init net(s) not found in the CDL: {', '.join(unmapped[:5])}")
                 tasks['cdl'] = (cfg['input']['cdl'], wd / 'cdl' / 'sim', cdl_init)
+            mon_nodes = _monitor_nodes(cfg, ckt, sel, nets, npaths, tasks, log)
             with ThreadPoolExecutor(max_workers=jobs) as ex:
                 extra = [s for s in waves.saves(picked, ckt.ports) if s not in saves] if picked else []
-                futs = {k: ex.submit(_sim_timed, nl, ev, d, saves + (extra if k == 'full' else []), ini)
+                futs = {k: ex.submit(_sim_timed, nl, ev, d, saves + (extra if k == 'full' else []) +
+                                     [x for x in (mon_nodes.get(k) or {}).values() if x not in saves], ini)
                         for k, (nl, d, ini) in tasks.items()}
                 res, bad, simt = {}, {}, {}
+                mon_waves = {}
                 for k, f in futs.items():
                     wf, bad[k], simt[k] = f.result()
+                    mon_waves[k] = {n: (wf['time'], wf[x]) for n, x in (mon_nodes.get(k) or {}).items()
+                                    if x in wf and 'time' in wf}
                     if k == 'full':
                         wf_full = wf
                     res[k] = measure(wf, ev, sel.outputs, vcfg['metrics'])
@@ -329,6 +438,12 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
                         log(f'   init check FAILED in {k}: {bad[k][:3]}')
             ref = res['full']
             log('   full DSPF: ' + '  '.join(f'{k} {v:.2f}' for k, v in ref.items()))
+            if cfg.get('monitor'):
+                from . import monitor as MON
+                MON.write(wd, cfg['monitor'], list(tasks), {k: 'dspf' if k == 'full' else _label(k) for k in tasks},
+                          mon_nodes, mon_waves, 'full', log)
+            REU.report(sim, out, log)
+            sim.LINKED = []
             step(f'simulations ({len(tasks)}, {jobs} in parallel)')
             REV['levels'].append(dict(level='full DSPF', R=full_stats['R'], Cg=full_stats['C'] - full_stats['Cc'],
                                       Cc=full_stats['Cc'], MOSFET=full_stats['devices'],
@@ -388,6 +503,12 @@ def main(cfg_path, overrides=None, verify=None, log=print) -> int:
         if picked and vcfg['enable']:
             try:
                 REV['waves'] = _waves(wf_full, picked, ev, ckt, REV.get('stages') or [], wd)
+                try:                                     # the GUI colours the schematic: red = switches in the event
+                    (wd / 'waves' / 'toggling.json').write_text(json.dumps(dict(   # one event: 1 edge, 2 = a glitch
+                        flips={n: (2 if s.kind == 'glitch' else 1) if s.toggles else 0
+                               for n, s in sorted(states.items())})))
+                except (OSError, NameError):
+                    pass
                 step('waveform charts')
             except Exception as e:
                 log(f'   waveform charts skipped ({e})')

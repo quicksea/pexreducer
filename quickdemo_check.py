@@ -2,6 +2,7 @@
 
 Reads the files the tool writes anyway (no console text):
   runs/<run>/summary.csv                     worst error per level of each `run`
+  runs/<run>/report.json                     internal events: the cut error and each level's total error
   runs/<run>/report/explain/history.json     every explain / whatif call: exit code, metrics [base, new]
 Prints one table and exits with 0 if everything matches, 1 otherwise.
 Usage:  python3 quickdemo_check.py
@@ -38,6 +39,20 @@ for run, levels in exp['runs'].items():
         got = float(r['worst_err%']) if r else None
         ok = got is not None and abs(got - float(want)) <= tol and r['status'] == 'PASS'
         add(f'run {run}, level {level}: worst error %', f'{float(want):.3f}',
+            'missing' if got is None else f'{got:.3f}', ok)
+
+for run, want in (exp.get('internal') or {}).items():  # internal events: vs the full DSPF before the cut
+    f = ROOT / 'runs' / run / 'report.json'
+    j = json.loads(f.read_text()) if f.exists() else {}
+    cut = (j.get('source') or {}).get('worst')
+    add(f'internal {run}: cut error %', f"{float(want['cut']):.3f}", 'missing' if cut is None else f'{cut:.3f}',
+        cut is not None and abs(cut - float(want['cut'])) <= tol)
+    rows_ = {r['level']: r for r in ((j.get('two_ref') or {}).get('rows') or [])}
+    for level, w in (want.get('total') or {}).items():
+        r = rows_.get(str(level))
+        got = r['total']['worst'] if r else None
+        ok = got is not None and abs(got - float(w)) <= tol and r['total']['status'] == 'PASS'
+        add(f'internal {run}, level {level}: total error %', f'{float(w):.3f}',
             'missing' if got is None else f'{got:.3f}', ok)
 
 for e in exp['explains']:

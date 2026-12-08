@@ -74,7 +74,11 @@ def profile(cfg: dict):
 
 
 def read_netlist(cfg: dict, path=None):
-    """read the extracted netlist with the configured reader; rename layers by the profile's layer_names map"""
+    """read the extracted netlist with the configured reader; rename layers by the profile's layer_names map.
+    An internal event's cut (cfg['_ckt'], the circuit it built; internal.block_cfg loads it): that circuit, never the
+    cut's SPICE file read as a DSPF (it has no *|NET sections: nets and nodes would be lost)"""
+    if path is None and cfg.get('_ckt') is not None:
+        return cfg['_ckt']
     ckt = reader(cfg['input']['format']).read(path or cfg['input']['netlist'])
     names = profile(cfg).layer_names
     if names:

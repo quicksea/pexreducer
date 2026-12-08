@@ -110,8 +110,25 @@ def delete_results(root: Path, cfg_rel: str) -> dict:
     return _to_trash(root, [out], f'results_{out.name}')
 
 
+def delete_changes(root: Path, rels) -> dict:
+    """several change files at once (the What-if tab's "remove all"): one trash entry; protected ones are refused"""
+    ps = []
+    for rel in rels or []:
+        p = _inside(root, rel)
+        r = p.relative_to(root.resolve()).as_posix()
+        if not r.startswith('configs/whatif/') or p.suffix not in ('.yaml', '.yml'):
+            raise ValueError(f'{r}: only change files under configs/whatif/ can be removed here')
+        if is_protected(root, r):
+            raise ValueError(f'{r} is an example the demo needs (protected)')
+        ps.append(p)
+    if not ps:
+        return dict(moved=0)
+    return _to_trash(root, ps, f'changes_{len(ps)}')
+
+
 def delete_change(root: Path, rel: str) -> dict:
     p = _inside(root, rel)
+    rel = p.relative_to(root.resolve()).as_posix()      # normalized: configs/whatif/../x.yaml is configs/x.yaml
     if not rel.startswith('configs/whatif/') or p.suffix not in ('.yaml', '.yml'):
         raise ValueError('only change files under configs/whatif/ can be removed here')
     if is_protected(root, rel):

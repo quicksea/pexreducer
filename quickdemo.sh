@@ -142,6 +142,13 @@ step "21e. What-if: the VEND output inverter with 2x fingers. Expected: s_vend -
      "   (the bigger gate loads the flip-flop output)."
 python3 -m pexreduce whatif configs/vendfsm_block_tt0p5v_0c.yaml --changes configs/whatif/vendfsm_block/c2_vend_out_2xfinger_reduced.yaml
 
+step "21f. Internal event: from the VEND flip-flop's internal clock XFV/CLKN (falling) to VEND, with the full RC of" \
+     "   that path only (about 20 s). Config: configs/vendfsm_int_clkn_vend_tt0p5v_0c.yaml (mode: internal, source:" \
+     "   the block run above). The tool finds the stages between the two nets, cuts them out and replays the boundary" \
+     "   (and the switching neighbours: aggressors) from the block run. Look at: every level against two references:" \
+     "   the cut's DSPF (reduction 0.166 %) and the full DSPF before the cut (total 0.236 %; the cut itself 0.183 %)."
+python3 -m pexreduce run configs/vendfsm_int_clkn_vend_tt0p5v_0c.yaml
+
 # ======================================================================================================
 step "22. Check every result against the reference numbers (quickdemo_expected.yaml)."
 python3 quickdemo_check.py

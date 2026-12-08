@@ -17,6 +17,7 @@ from __future__ import annotations
 import html
 import json
 from collections import defaultdict
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -50,12 +51,13 @@ def _geom(c):
     shape = _shape(c)
     w = 70 if shape == 'box' else 56
     n = max(len(ins), len(outs), 1)
-    h = max(40, 24 * n + 16)
+    pp = 32 if getattr(c, 'block', '') else 24       # a block box: room for a net's name + RC lines at every pin
+    h = max(40, pp * n + 16)
     pin = {}
     for k, p in enumerate(ins):
-        pin[p] = (0, h / 2 + (k - (len(ins) - 1) / 2) * 24)
+        pin[p] = (0, h / 2 + (k - (len(ins) - 1) / 2) * pp)
     for k, p in enumerate(outs):
-        pin[p] = (w + (8 if shape in ('inv', 'nand', 'nor', 'xnor') else 0), h / 2 + (k - (len(outs) - 1) / 2) * 24)
+        pin[p] = (w + (8 if shape in ('inv', 'nand', 'nor', 'xnor') else 0), h / 2 + (k - (len(outs) - 1) / 2) * pp)
     return w, h, pin
 
 
@@ -107,10 +109,30 @@ def stages(cells, trigger) -> Dict[str, int]:
 
 
 # ------------------------------------------------------------------ the top drawing
+def grid_of(cells) -> Optional[Dict[str, Tuple[int, int]]]:
+    """a level that is a regular array of boxes (every instance a block named <stem><row>_<col>, one stem, at least
+    2 x 2, each position once) -> {cell: (row, col)}; else None"""
+    if not cells or not all(getattr(c, 'block', '') for c in cells.values()):
+        return None
+    pos, stems = {}, set()
+    for name in cells:
+        m = re.match(r'^(.*?)(\d+)_(\d+)$', name.rsplit('/', 1)[-1])
+        if not m:
+            return None
+        stems.add(m.group(1).upper())
+        pos[name] = (int(m.group(2)), int(m.group(3)))
+    rows, cols = {r for r, _ in pos.values()}, {c for _, c in pos.values()}
+    if len(stems) != 1 or len(rows) < 2 or len(cols) < 2 or len(set(pos.values())) != len(pos):
+        return None
+    return pos
+
+
 def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Dict[str, int]] = None,
-            href=None, highlight=None, disp=None) -> Tuple[str, dict]:
+            href=None, highlight=None, disp=None, grid=None) -> Tuple[str, dict]:
     """highlight: {'cells': {name: note}, 'nets': {net: note}} -> red marks + notes (what-if / explain pages);
-    disp: name shown for a net / cell / port (hierarchical pages: local names inside an instance)"""
+    disp: name shown for a net / cell / port (hierarchical pages: local names inside an instance);
+    grid: {cell: (row, col)} (grid_of): the boxes placed as the array is (column = col, equal row pitch); a net
+    to a box below in the same column is wired down through the gap under its driver"""
     D = disp or (lambda n: n)
     stage = stage or {}
     hl = highlight or {}
@@ -138,6 +160,10 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
         el.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="#000"/>')
 
     outs_up = {o.upper(): o for o in outputs}
+    if grid:                                  # columns of the array (column 0 = the input ports)
+        c0 = min(c for _, c in grid.values())
+        for c in cells.values():
+            c.level = grid[c.name][1] - c0 + 1
     maxlv = max([c.level for c in cells.values()] or [0])
     port_col = maxlv + 1
     # ---- driver info and receivers per net
@@ -160,12 +186,37 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
     # ---- y placement: barycenter, aligned to the driving pin when possible
     ypin: Dict[str, float] = {}
     y_in = 100.0
-    step = 24 if any(getattr(c, 'block', '') for c in cells.values()) else 60   # boxes: ports at the pin pitch
+    step = 32 if any(getattr(c, 'block', '') for c in cells.values()) else 60   # boxes: ports at the pin pitch
     for p in inputs:                                         # input ports: stacked; refined after cells
         ypin[p.upper()] = y_in
         y_in += step
     ypos_c = {}
-    for col in sorted(cols):
+    vert: Dict[str, list] = {}               # grid: net -> receivers (rcv entries) in the same column, rows below
+    vk: Dict[str, int] = {}                  # grid: lane index of such a net at its driver
+    uR: Dict[int, int] = defaultdict(int)    # grid: lanes per column
+    hmax = max([g[1] for g in geo.values()] or [0])
+    if grid:
+        r0 = min(r for r, _ in grid.values())
+        for c in sorted(cells.values(), key=lambda c: c.name):
+            k = 0
+            for p in _pins(c)[1]:
+                n = c.outs.get(p)
+                if n is None:
+                    continue
+                below = [t for t in rcv.get(n, []) if t[0] != 'port' and t[0].name in grid and
+                         grid[t[0].name][1] == grid[c.name][1] and grid[t[0].name][0] > grid[c.name][0]]
+                if below:
+                    vert[n], vk[n] = below, k
+                    k += 1
+            uR[c.level] = max(uR[c.level], k)
+        pitch = hmax + 70 + 9 * max(uR.values() or [0])
+        for c in cells.values():
+            w, h, pin = geo[c.name]
+            y = 100.0 + (grid[c.name][0] - r0) * pitch
+            ypos_c[c.name] = y
+            for p, n in c.outs.items():
+                ypin[n] = y + pin[p][1]
+    for col in (() if grid else sorted(cols)):
         def bary(c):
             ys = [ypin[n] for n in c.ins.values() if n in ypin]
             return sum(ys) / len(ys) if ys else 1e9
@@ -232,9 +283,9 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
     colx: Dict[int, float] = {}
     x = 40.0
     for col in range(0, port_col + 1):
-        colx[col] = x + lab[col] + (40 if col == 0 else 0)
+        colx[col] = x + 7 * uR.get(col, 0) + lab[col] + (40 if col == 0 else 0)     # grid: down lanes left of it
         cw = max([geo[c.name][0] + 8 for c in cols.get(col, [])] or [16])
-        x = colx[col] + cw + stub[col] + 14 * len(lanes[col]) + 30
+        x = colx[col] + cw + stub[col] + 14 * len(lanes[col]) + 9 * uR.get(col, 0) + 30
     width = x + 160
     pos = {c.name: (colx[c.level], ypos_c[c.name]) for c in cells.values()}
     height = max([pos[c][1] + geo[c][1] for c in pos] + [y_in]) + 140
@@ -278,10 +329,13 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
         text(x - 25, y + 4, D(n), 10, 'end', color)
     lane_of = {}
     for col, ns in lanes.items():
-        ns.sort(key=lambda n: _ydrv(n, drv, pinxy))
+        # grid: the wires to the next column go down by a pin or more, so the top driver takes the outer lane (its
+        # turn is past the lower drivers' stubs, which sit on its receivers' y)
+        ns.sort(key=lambda n: -_ydrv(n, drv, pinxy) if grid else _ydrv(n, drv, pinxy))
         for k, n in enumerate(ns):
             lane_of[n] = k
     for n, d in drv.items():
+        el.append(f'<g data-net="{E(n)}">')               # one net's wires + labels (the GUI colours it by the run)
         col = lvl_of(d)
         xd, yd = pinxy[('port', n)] if d[0] == 'port' else pinxy[(d[1].name, d[2])]
         cw = max([geo[c.name][0] + 8 for c in cols.get(col, [])] or [16])
@@ -292,7 +346,8 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
             xr = x_se - 46
             line([(xd, yd), (xr, yd)])
             pts = [(xr + 3 * i, yd + (0 if i in (0, 10) else (-4 if i % 2 else 4))) for i in range(11)]
-            line(pts, '#b00', 1.6)
+            el.append(f'<polyline class="rsym" points="{" ".join(f"{a:.1f},{b:.1f}" for a, b in pts)}" fill="none" '
+                      f'stroke="#b00" stroke-width="1.6"/>')
             line([(xr + 30, yd), (x_se, yd)])
         else:
             line([(xd, yd), (x_se, yd)])
@@ -307,7 +362,7 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
         horiz.append((yd, xd, x_se, n))
         done = set()
         if n in trunk_rx:
-            xl = x_se + 14 * (lane_of[n] + 1)
+            xl = x_se + 9 * uR.get(col, 0) + 14 * (lane_of[n] + 1)     # grid: past the down lanes
             targets = []
             for r in trunk_rx[n]:
                 if r[0] == 'port':
@@ -328,6 +383,16 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
                 segs = ys.count(yy) + (yy > min(ys)) + (yy < max(ys))
                 if segs >= 3:
                     dot(xl, yy)
+        if n in vert and d[0] == 'cell':                  # grid: down the gap under the driver, into the left side
+            k = vk[n]
+            xr = x_se + 9 * (k + 1)                       # nearest the box: the next-column wires turn further out
+            ych = ypos_c[d[1].name] + hmax + 24 + 9 * k
+            for t_ in vert[n]:
+                px, py = pinxy[(t_[0].name, t_[1])]
+                xl = colx[t_[0].level] - lab[t_[0].level] - 6 - 7 * k
+                line([(x_se, yd), (xr, yd), (xr, ych), (xl, ych), (xl, py), (px, py)])
+                horiz.extend([(yd, x_se, xr, n), (ych, xl, xr, n), (py, xl, px, n)])
+                done.add(id(t_))
         far = []                                           # receivers reached by a name label only
         for r in rcv.get(n, []):
             key = id(r) if r[0] != 'port' else ('port', r[1])
@@ -349,10 +414,7 @@ def top_svg(cells, blocks, inputs, outputs, title: List[str], stage: Optional[Di
                       f'stroke-width="1.2"/>')
             dest = ' '.join(far[:2]) + (f' +{len(far) - 2}' if len(far) > 2 else '')
             text(x_se + 16, yd + 3, f'to {dest}', 9, color='#555')
-        if n in trunk_rx or rcv.get(n):
-            pass
-        elif d[0] == 'cell':                              # unused output: open stub with its name
-            pass
+        el.append('</g>')
     # output port symbols
     for n, o in outs_up.items():
         d = drv.get(n)
@@ -393,7 +455,13 @@ _PORT_Y: Dict[str, float] = {}
 
 
 def _port_y(name, net, yd):
-    return _PORT_Y.setdefault(name, yd)
+    """an output port's y: its driver's, moved down while another port's name is there"""
+    if name not in _PORT_Y:
+        y = yd
+        while any(abs(y - u) < 20 for u in _PORT_Y.values()):
+            y += 24
+        _PORT_Y[name] = y
+    return _PORT_Y[name]
 
 
 def _ydrv(n, drv, pinxy):
@@ -549,7 +617,7 @@ def _write_hier(out_dir, cdl, leaf, blocks, inputs, outputs, title, stage, per='
                     if any(not c.block for c in cells.values()) else '') if x)]
         _PORT_Y.clear()
         svg, rep = top_svg(cells, blocks if per == 'instance' else {}, ins, outs, head, stage if per == 'instance' else {},
-                           href=lambda c: page_of(c) if c.block else None, disp=disp)
+                           href=lambda c: page_of(c) if c.block else None, disp=disp, grid=grid_of(cells))
         stem = 'top' if fname == 'index.html' else fname[:-5]
         (out / f'{stem}.svg').write_text(svg)
         nav = ' / '.join(f'<a href="{E(f)}">{E(t)}</a>' for t, f in crumbs)
@@ -656,7 +724,7 @@ def _overview_hier(cells, blocks, cdl, inputs, outputs, title, stage, highlight)
     head = list(title) + ([f'shown: instance {path} ({master}); the full drawing has one page per instance']
                           if path else [])
     _PORT_Y.clear()
-    svg, _ = top_svg(lv, blocks, ins, outs, head, stage, highlight=hl2, disp=_local_names(prefix, netmap))
+    svg, _ = top_svg(lv, blocks, ins, outs, head, stage, highlight=hl2, disp=_local_names(prefix, netmap), grid=grid_of(lv))
     return svg
 
 
@@ -745,9 +813,14 @@ def draw_cdl(cdl_path, top: str, out_dir, trigger=None, static=None, level='gate
     cells, inputs, outputs, warns = M.from_cdl(info, top, static)
     if trigger:
         inputs = [p for p in inputs if p.upper() == trigger.upper()] + [p for p in inputs if p.upper() != trigger.upper()]
-    M.levels(cells, inputs if not trigger else [trigger])
-    if trigger and any(c.level == 0 for c in cells.values()):
-        M.levels(cells, inputs)
+    if not trigger:                                      # block mode: feedback (flip-flop loops) cut, as the reduced page
+        M.levels_bfs(cells, inputs)
+    else:
+        M.levels(cells, [trigger])
+        if any(c.level == 0 for c in cells.values()):
+            M.levels(cells, inputs)
+        if any(c.level > len(cells) for c in cells.values()):   # a loop kept growing the columns: cut it
+            M.levels_bfs(cells, [trigger] + [p for p in inputs if p.upper() != trigger.upper()])
     title = [f'{top}: pre-layout schematic from {Path(cdl_path).name} ({len(cells)} cells)',
              f'inputs: {" ".join(inputs)}   outputs: {" ".join(outputs)}'
              + (f'   static: {" ".join(f"{k}={v}" for k, v in sorted((static or {}).items()))}' if static else '')]

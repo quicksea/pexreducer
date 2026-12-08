@@ -105,8 +105,13 @@ def main(root: str = '.') -> int:
     # 3. block mode, no simulator: config, testbench copy, .mt0 parsing, CDL drop-in, PASS/FAIL rule
     try:
         _block_checks(check)
+        _internal_checks(check)
     except Exception as e:
         check('block: checks ran', False, f'{type(e).__name__}: {e}')
+    try:
+        _reuse_checks(check)
+    except Exception as e:
+        check('reuse: checks ran', False, f'{type(e).__name__}: {e}')
 
     n_imp = sum(1 for x in ok if x.startswith('import '))
     print(f'selftest: {len(ok)} of {len(ok) + len(bad)} checks passed ({n_imp} modules imported, GUI checked)')
@@ -174,10 +179,12 @@ def _stream_checks(check, d: Path) -> None:
     from . import stream as STM
     (d / 'mini.dspf').write_text(_MINI_DSPF)
     outs = {}
-    for eng in ('memory', 'stream'):
+    for eng in ('memory', 'stream', 'stream2'):
         (d / f'mini_{eng}.yaml').write_text(
             f'name: mini_{eng}\nmode: block\ninput: {{netlist: mini.dspf, top: BLK2}}\ntestbench: tb/tb.sp\n'
-            f'supplies: [VDD, VSS]\nreduce: {{tol: 0.3, engine: {eng}}}\nemit: {{schematic: {{enable: false}}}}\n'
+            f'supplies: [VDD, VSS]\nreduce: {{tol: 0.3, engine: {eng[:6]}'
+            + (', jobs: 2' if eng == 'stream2' else ', jobs: 1' if eng == 'stream' else '')
+            + '}\nemit: {schematic: {enable: false}}\n'
             'levels: {dspf: {sim: false}, polygon: {netlist: true, sim: false}, reduced: {netlist: true, sim: false},'
             ' cdl: {sim: false}}\noutput_dir: runs/{name}\n')
         cfg, _ = C.load(str(d / f'mini_{eng}.yaml'))
@@ -187,6 +194,60 @@ def _stream_checks(check, d: Path) -> None:
     check('stream: reduced netlist and blocks.json byte-identical to the memory engine',
           rd('memory', 'tol0.3/BLK2_tol0.3.sp') == rd('stream', 'tol0.3/BLK2_tol0.3.sp')
           and rd('memory', 'tol0.3/blocks.json') == rd('stream', 'tol0.3/blocks.json'))
+
+    big = C.STREAM_AUTO_BYTES
+    try:
+        rc = lambda mode, eng='auto', prov='auto': C.resolve_engine(dict(
+            mode=mode, input=dict(netlist=str(d / 'mini.dspf')),
+            reduce=dict(engine=eng, provenance=prov, lossless=True)))
+        small = rc('block')
+        C.STREAM_AUTO_BYTES = 1                            # the mini DSPF counts as large
+        large, event, given = rc('block'), rc('event'), rc('block', 'memory', True)
+    finally:
+        C.STREAM_AUTO_BYTES = big
+    check('engine auto: small DSPF -> memory, large -> stream (block: without provenance; event mode always stores '
+          'it), given kept',
+          small == ('memory', True) and large == ('stream', False) and event == ('stream', True)
+          and given == ('memory', True))
+    kw = C.check_keys({'mode': 'block', 'testbench': 't.sp', 'trigger': {}, 'verify': {'measures': ['a']},
+                       'reduce': {'tl': 1}}, 'block')
+    pr = C.prune(dict(mode='block', testbench='t.sp', trigger={}, window='1n', verify={'abs': {}, 'metrics': []},
+                      levels={'pi': {}, 'reduced': {}}))
+    check('yaml keys per mode: other-mode / unknown keys warned (tol suggested), resolved yaml pruned to the mode',
+          len(kw) == 3 and 'tol?' in kw[2] and '.measure' in kw[1] and set(pr) == {'mode', 'testbench', 'verify',
+                                                                                     'levels'}
+          and pr['verify'] == {'abs': {}} and list(pr['levels']) == ['reduced'], str(kw))
+    from . import netcache as NC
+    base = dict(mode='block', name='a', output_dir='/x/a', input=dict(netlist=str(d / 'mini.dspf')),
+                reduce=dict(tol=[0.3], jobs=2), levels={'polygon': {'netlist': True, 'sim': False}},
+                monitor=['A'], simulator={'jobs': 4}, testbench='t.sp')
+    var = lambda **k: NC.key(dict(base, **k), 'block')
+    check('netlist reuse key: same for another name / output_dir / monitor / simulator / reduce.jobs, '
+          'differs for another tol or polygon level',
+          var() == var(name='b', output_dir='/y/b', monitor=[], simulator={'jobs': 1}, reduce=dict(tol=[0.3], jobs=1))
+          and var() != var(reduce=dict(tol=[0.5], jobs=2)) and var() != var(levels={'polygon': {'netlist': False}}))
+    G = 1 << 30
+    jb = lambda sz, av: STM._jobs({'reduce': {'jobs': 'auto'}}, 5000, int(sz), int(av))
+    check('jobs auto: limited by memory (1.67 GB DSPF on 7.4 GB -> 1), by cores with memory to spare; given kept',
+          jb(1.67e9, 7.4 * G) == 1 and jb(4e8, 64 * G) == STM._cores() and
+          STM._jobs({'reduce': {'jobs': 3}}, 5000, int(1.67e9), int(G)) == 3)
+    import tempfile as _tf2
+    with _tf2.TemporaryDirectory() as td:
+        big = Path(td) / 'big.dspf'
+        with open(big, 'wb') as fh:                      # a sparse 400 MB file: its size only
+            fh.truncate(400 * 10 ** 6)
+        pc = lambda eng, av: STM.plan({'mode': 'block', 'input': {'netlist': str(big)},
+                                       'reduce': {'engine': eng, 'provenance': eng != 'stream', 'jobs': 'auto'}},
+                                      avail=int(av), cores=8)
+        m7, s7, s64 = pc('memory', 5 * G), pc('stream', 3 * G), pc('stream', 64 * G)
+        w = STM.plan_lines(m7)[1] or ''
+        check('stream.plan: the memory engine on a 400 MB DSPF does not fit 5 GB (warned, stream advised); '
+              'stream fits, more processes with more memory',
+              not m7['fits'] and 'reduce.engine: stream' in w and s7['fits'] and s7['jobs'] >= 1 and
+              s7['jobs'] < 8 and s64['jobs'] == 8 and STM.plan_lines(s7)[1] is None)
+    check('stream: pass 2 in 2 processes = 1 process (every netlist and blocks.json byte-identical)',
+          all(rd('stream', r) == rd('stream2', r) for r in
+              ('tol0.3/BLK2_tol0.3.sp', 'tol0.3/blocks.json', 'polygon/BLK2_polygon.sp')))
 
     def elems(path):
         out = {}
@@ -199,6 +260,14 @@ def _stream_checks(check, d: Path) -> None:
     check('stream: polygon netlist has the same elements and values', elems(pm) == elems(ps) and len(elems(ps)) > 5)
     ix = STM.Index(d / 'mini.dspf').scan()
     ck = STM.StreamCircuit(ix)
+    cfg_s, _ = C.load(str(d / 'mini_stream.yaml'))
+    stored = next(b for b in json.loads(rd('stream', 'tol0.3/blocks.json')) if b.get('kind') == 'provenance')
+    got = json.loads(json.dumps(STM.ProvBuilder(STM._Prep(ix, ck, cfg_s), 0.3).for_nets(['A', 'Y', 'VDD', 'VSS'])))
+    check('stream: provenance rebuilt per net (reduce.provenance false) = the stored one',
+          all(got[k] == stored[k] for k in ('R', 'C', 'Cc')) and got['Cc'])
+    pair = json.loads(json.dumps(STM.ProvBuilder(STM._Prep(ix, ck, cfg_s), 0.3).for_nets(['Y'], partners=['A'])))
+    check('stream: provenance of a net pair only (explain) = the stored entries of that pair',
+          pair['Cc'] == stored['Cc'] and all(pair['C'][k] == stored['C'][k] for k in pair['C']))
     ck.focus(['Y'])
     pg = ck.polygon()
     file_el = {ln.split()[0]: ln.split()[1:4] for ln in ps.read_text().splitlines()
@@ -207,6 +276,333 @@ def _stream_checks(check, d: Path) -> None:
     check('stream: on-demand polygon of a net = the written polygon netlist (names, nodes, values)',
           got and all(file_el.get(k) == v for k, v in got.items()) and any(k.startswith('Cc_A__Y') for k in got)
           and ck.lines.get('R7') == 35)
+
+
+def _internal_checks(check) -> None:
+    """internal event (internal.py): edge picking, measures, testbench loads, stages / path selection"""
+    from . import internal as I
+    from .ir import Circuit, Device, Net, Node
+    from .path import NetState
+    t = [i * 1e-12 for i in range(0, 3001)]
+    v = [0.7 if (1000 <= i < 2000) else 0.0 for i in range(0, 3001)]          # rise at 1n, fall at 2n
+    check('internal: trigger edges (nth, t, window)',
+          abs(I.pick_edge(t, v, 0.35, {'net': 'A', 'edge': 'rise'}) - 0.9995e-9) < 1e-12 and
+          abs(I.pick_edge(t, v, 0.35, {'net': 'A', 'edge': 'fall', 't': '1.9n'}) - 1.9995e-9) < 1e-12)
+    try:
+        I.pick_edge(t, v, 0.35, {'net': 'A', 'edge': 'rise', 'nth': 2})
+        ok = False
+    except ValueError as e:
+        ok = 'rise' in str(e)
+    check('internal: a missing edge names the edges there are', ok)
+    w = [0.0 if i < 1100 else 0.7 for i in range(0, 3001)]
+    m = I.measure(t, v, t, w, 'rise', 0.9995e-9, 2e-9, 0.0, 0.7, True)
+    check('internal: delay measured from the trigger crossing', abs(m['d'] - 1e-10) < 2e-12)
+    tb = 'XDUT a b y VSS VDD TOP\n.subckt LD in far gnd\nC1 in gnd 1f\n.ends LD\nXL y yf 0 LD\nXX a y 0 LD\nC9 b 0 1f\n'
+    lines, hit, _ = I._tb_loads(tb, 'XDUT', {'A': 'a', 'B': 'b', 'Y': 'y'}, ['Y'], {'VSS', 'VDD'})
+    check('internal: testbench loads on a cut output port copied (only private ones)',
+          hit == ['Y'] and any(l.startswith('XL ') for l in lines) and not any(l.startswith('XX ') for l in lines))
+    tb2 = ('XDUT a y vss vdd TOP\nCL y vss 2f $ load\nRL y far 1k\nCF far 0 3f\nXI y vdd vss INV\n'
+           '.subckt INV y vdd vss\nM1 o y vss vss n\n.ends INV\nC0 a 0 1f\n')
+    lines, hit, _ = I._tb_loads(tb2, 'XDUT', {'A': 'a', 'Y': 'y', 'VSS': 'vss', 'VDD': 'vdd'}, ['Y'], {'VSS', 'VDD'})
+    check('internal: loads to a rail / in two parts / a cell copied; .subckt text kept; inputs not',
+          {l.split()[0] for l in lines if l[:1] in 'CRX'} == {'CL', 'RL', 'CF', 'XI'} and
+          'CL Y VSS' in ' '.join(lines) and 'M1 o y vss vss n' in lines and not any(l.startswith('C0') for l in lines))
+    tt, vv = I._upto([0, 1e-9, 2e-9], [0.0, 0.0, 1.0], 1.5e-9)
+    check('internal: PWL replay keeps a ramp across the window end', tt[-1] == 1.5e-9 and abs(vv[-1] - 0.5) < 1e-12)
+    pw = I.pwl_lines('X', 'x', [0, 1.234567e-6, 1.2345671e-6], [0, 0, 0.7], 2e-6, 1e-3)
+    check('internal: PWL times keep 12 digits', '1.2345671e-06' in ' '.join(pw))
+    slow = [0.0 if i < 1000 else min(0.7, (i - 1000) * 0.7 / 400) for i in range(0, 3001)]   # 10 % before td
+    m2 = I.measure(t, v, t, slow, 'rise', 0.9995e-9, 2e-9, 0.0, 0.7, True, 0.99e-9, 1.05e-9)
+    check('internal: slew on the same transition when its 10 % is before td',
+          m2['s'] is not None and abs(m2['s'] - 320e-12) < 3e-12)
+    late = [0.0 if i < 2500 else 0.7 for i in range(0, 3001)]
+    check('internal: no crossing after the window end',
+          I.measure(t, v, t, late, 'rise', 0.9995e-9, 2e-9, 0.0, 0.7, True)['d'] is None)
+    # two inverters A -> N1 -> Y plus a side inverter S -> Z driven elsewhere
+    ck = Circuit(name='T', ports=['A', 'Y', 'VDD', 'VSS'])
+    def inv(n, a, y):
+        return [Device(f'M{n}N', 'M', {'d': y, 'g': a, 's': 'VSS', 'b': 'VSS'}, 'n'),
+                Device(f'M{n}P', 'M', {'d': y, 'g': a, 's': 'VDD', 'b': 'VDD'}, 'p')]
+    ck.devices = inv(1, 'A', 'N1') + inv(2, 'N1', 'Y') + inv(3, 'S', 'Z')
+    for n in ('A', 'N1', 'Y', 'S', 'Z', 'VDD', 'VSS'):
+        ck.nets[n] = Net(n, 0.0, [n]); ck.nodes[n] = Node(n, n)
+    st = {n: NetState('rise' if n in ('A', 'Y') else 'fall' if n == 'N1' else 'static', 0, 0, 0) for n in ('A', 'N1', 'Y', 'S', 'Z')}
+    sel = I.select(ck, {'VDD', 'VSS'}, st, 'N1', ['Y'])
+    kept = {d for s in sel['path'] for d in sel['members'][s]}
+    check('internal: path = stages from the trigger to the targets only', kept == {'M2N', 'M2P'} and sel['reach'] == ['Y'])
+    ck.nodes['n1'] = Node('n1', 'N1')                    # a node that clashes with the port name (case-insensitive)
+    cc, bp, tp, _ = I.cut(ck, sel, {'VDD', 'VSS'}, 'N1', ['Y'], 'CUT', 0)
+    check('internal: a cut port never takes the name of another node', bp['N1'].upper() != 'N1' and
+          bp['N1'] in cc.ports and tp['Y'] == 'Y')
+    from .ir import Cap
+    ck.caps = [Cap('Cc_1', 'Y', 'Z', 1e-15, (), None, True)]     # coupling to a net outside the cut
+    cc, _, _, _ = I.cut(ck, sel, {'VDD', 'VSS'}, 'N1', ['Y'], 'CUT', 0, ground='GNDX')
+    import json as _json
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / 'summary.md').write_text('# x\n')
+        (td / 'report.json').write_text(_json.dumps(dict(levels=[
+            dict(level='dspf', label='DSPF of the cut', measures={'d_y': 100e-12}),
+            dict(level='tol0.3', label='reduced tol 0.3', measures={'d_y': 101e-12},
+                 result=dict(worst=1.0, status='PASS', err={'d_y': 1.0}))])))
+        bc = dict(verify=dict(target=0.05, abs={}, measures='all', fail_exit_code=1))
+        rc_ok = I._two_ref(td, bc, {'d_y': 104e-12}, 'the full DSPF', lambda *a: None)
+        rc_bad = I._two_ref(td, bc, {'d_y': 95e-12}, 'the full DSPF', lambda *a: None)
+        rc_none = I._two_ref(td, bc, None, '', lambda *a: None)
+        rows = _json.loads((td / 'report.json').read_text())['two_ref']['rows']
+        check('internal: levels judged on the total error vs the full DSPF (cut + reduction); none: block verdict',
+              rc_ok == 0 and rc_bad == 1 and rc_none is None and rows[1]['reduction']['status'] == 'PASS')
+    check('internal: coupling to a removed net goes to the ground rail given (not a fixed VSS)',
+          [(c.n1, c.n2, c.coupling) for c in cc.caps] == [('Y', 'GNDX', False)] and cc.ground == 'GNDX')
+    ag = {}
+    cc, _, _, _ = I.cut(ck, sel, {'VDD', 'VSS'}, 'N1', ['Y'], 'CUT', 0, aggr=lambda m: m == 'Z', min_cc=0.5e-15, agg=ag)
+    cc2, _, _, _ = I.cut(ck, sel, {'VDD', 'VSS'}, 'N1', ['Y'], 'CUT', 0, aggr=lambda m: True, min_cc=2e-15)
+    check('internal: a switching aggressor keeps its coupling to a port of its own; a small one goes to ground',
+          [(c.n1, c.n2, c.coupling) for c in cc.caps] == [('Y', 'AGG_Z', True)] and 'AGG_Z' in cc.ports and
+          ag['replayed'] == 1e-15 and ag['grounded'] == 0 and [c.coupling for c in cc2.caps] == [False])
+    ev, _ = __import__('pexreduce.block', fromlist=['x']).stand_ins(cc, ['VDD', 'VSS'])
+    check('block: a port on no transistor (an aggressor) is no logic input', 'AGG_Z' not in ev.sources)
+    tc = [i * 4e-12 for i in range(20)]                  # a 0->1 ramp 20..60 ps, sampled every 4 ps
+    vc = [min(1.0, max(0.0, (x - 20e-12) / 40e-12)) for x in tc]
+    tf = [i * 0.5e-12 for i in range(160)]
+    vf = [min(1.0, max(0.0, (x - 20e-12) / 40e-12)) for x in tf]
+    ec, ef = I.edge_sampling(tc, vc, 0.0, 1.0, 0.0, 1e-9), I.edge_sampling(tf, vf, 0.0, 1.0, 0.0, 1e-9)
+    tp = [i * 1e-12 for i in range(400)]
+    ramp = lambda a, b: [min(1.0, max(0.0, (x - a) / 40e-12)) - min(1.0, max(0.0, (x - b) / 40e-12)) for x in tp]
+    pulse, edge = ramp(100e-12, 250e-12), ramp(100e-12, 1.0)
+    bump = [0.4 * max(0.0, 1 - abs(x - 150e-12) / 50e-12) for x in tp]      # 0.4 V, never past mid-supply
+    fp, fe_, fg = (I.first_edge(tp, v, 0.0, 1.0, 0.0, 399e-12) for v in (pulse, edge, bump))
+    check('internal: a target pulse (up and down again in the window) is measured on its first edge; a bump '
+          'that never crosses mid-supply stays a glitch',
+          fp is not None and fp[0] == 'rise' and abs(fp[1] - 120e-12) < 1e-15 and abs(fp[2] - 270e-12) < 1e-15
+          and fe_ is not None and fe_[0] == 'rise' and fe_[2] is None and fg is None)
+    check('internal: the source sampling of an edge (few points: a noise-floor note)',
+          ec is not None and ec[1] < 10 and abs(ec[2] - 4e-12) < 1e-15 and ef is not None and ef[1] >= 10 and
+          I.edge_sampling(tc, [0.5] * 20, 0.0, 1.0, 0.0, 1e-9) is None)
+    from . import config as C
+    with _tf.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / 'b.yaml').write_text('name: b\nmode: block\n')
+        base = 'name: i\nmode: internal\nsource: {config: b.yaml}\ntrigger: {net: A}\ntargets: [Y]\n'
+        (td / 'i0.yaml').write_text(base)
+        (td / 'i1.yaml').write_text(base + 'levels: {pi: {sim: true}}\naggressors: {replay: true, min_cc: 0.01f}\n')
+        c0, _ = C.load(td / 'i0.yaml')
+        c1, _ = C.load(td / 'i1.yaml')
+        (td / 'tb.sp').write_text('.include "{NETLIST}"\n.measure tran d trig v(A) val=0.5 rise=1 targ v(Y) val=0.5 rise=1\n')
+        tb = 'testbench: tb.sp\ninput: {netlist: x.dspf, top: X}\n'
+        (td / 'b0.yaml').write_text('name: b\nmode: block\n' + tb)
+        (td / 'bf.yaml').write_text('name: bf\nmode: block\n' + tb + 'emit: {schematic: {flips: {still: 1, hot: 3}}}\n')
+        (td / 'bx.yaml').write_text('name: bf\nmode: block\n' + tb + 'emit: {schematic: {flips: {hot: 120%}}}\n')
+        cb, _ = C.load(td / 'b0.yaml')
+        cf, _ = C.load(td / 'bf.yaml')
+        from . import netcache as _NC
+        try:
+            C.load(td / 'bx.yaml'); bad = False
+        except ValueError:
+            bad = True
+        check('emit.schematic.flips: default 0 / 50 %, a count kept, a bad share refused; the colours never change '
+              'the netlist key', cb['emit']['schematic']['flips'] == {'still': 0, 'hot': '50%'} and
+              cf['emit']['schematic']['flips'] == {'still': 1, 'hot': 3} and bad and
+              _NC.settings(cb) == _NC.settings(dict(cf, name='b', output_dir=cb['output_dir'])))
+        (td / 'bw.yaml').write_text('name: b\nmode: block\n' + tb + 'emit: {waves: {max_gb: 3}}\n')
+        cw, _ = C.load(td / 'bw.yaml')
+        check('emit.waves.max_gb (a chart limit) never changes the netlist key', _NC.settings(cb) == _NC.settings(cw))
+        (td / 'i2.yaml').write_text(base.replace('trigger: {net: A}\ntargets: [Y]\n', '') +
+                                    'events:\n  - {name: e1, trigger: {net: A}, targets: [Y], monitor: CK}\n'
+                                    '  - {name: e2, trigger: {net: A}, targets: [Y], monitor: {nodes: [N1, N2]}}\n')
+        c2, _ = C.load(td / 'i2.yaml')
+        from .gui import jobs as _JB
+        try:
+            argv = _JB.build_cmd('run', {'config': 'i2.yaml', 'rerun': ['source', 'reduced']}, td)
+        except ValueError:
+            argv = []
+        check('internal: a per-event monitor is parsed like the top-level one; the GUI rerun box takes source',
+              [e.get('monitor') for e in c2['events']] == [['CK'], ['N1', 'N2']] and 'source,reduced' in argv)
+        check('internal: pi and aggressor replay off unless asked; asked: on',
+              not c0['levels']['pi']['sim'] and not c0['aggressors']['replay'] and c1['levels']['pi']['sim'] and
+              c1['aggressors']['replay'] and abs(c1['aggressors']['min_cc'] - 1e-17) < 1e-30 and
+              not c1['levels']['pathcut']['sim'])
+    from . import block as _BL
+    with _tf.TemporaryDirectory() as tdw:
+        tdw = Path(tdw)
+        (tdw / 'sim' / 'raw').mkdir(parents=True)
+        (tdw / 'sim' / 'raw' / 'timeSweep.tran.tran').write_text('x' * 2000)
+        wv = _BL._waves(tdw, None, set(), tdw / 'sim', [], lambda *a: None, max_bytes=1000)
+        wv0 = _BL._waves(tdw, None, set(), tdw / 'sim', [], lambda *a: None, max_bytes=0)
+    check('block: a waveform file over emit.waves.max_gb is skipped with a reason (shown in the summary / GUI)',
+          'over emit.waves.max_gb' in (wv.get('note') or '') and 'waterfall' not in wv and 'off' in (wv0.get('note') or ''))
+    import io as _io
+    import contextlib as _cl
+    from . import whatif as _WI, report as _RP
+    old_bu, old_rec = list(_WI._BLOCK_UNITS), _RP.REC
+    _WI._BLOCK_UNITS[:] = [False]                        # event mode: no crossing comes back as NaN
+    _RP.REC = _RP.Page('whatif')
+    buf = _io.StringIO()
+    with _cl.redirect_stdout(buf):
+        _WI._report_sim({'base': {'OUT:pin:delay_ps': 50.0, 'OUT:pin:slew_ps': 20.0},
+                         'whatif': {'OUT:pin:delay_ps': float('nan'), 'OUT:pin:slew_ps': 21.0}}, 'reduced netlists')
+        _WI._report_each({'base': {'A:pin:delay_ps': 50.0}, 'each1': {'A:pin:delay_ps': None},
+                          'whatif': {'A:pin:delay_ps': 55.0}}, [{'label': 'XU1'}])
+    rec, out_ = _RP.REC, buf.getvalue()
+    _WI._BLOCK_UNITS[:] = old_bu
+    _RP.REC = old_rec
+    js = __import__('json').dumps(_RP.finite({'m': [1.0, float('nan')], 'x': float('inf')}))
+    check('what-if (event mode): a NaN measure is failed with a reason, kept out of the metrics; the "each unit" '
+          'table says failed; history JSON has no NaN',
+          'OUT:pin:delay_ps' in rec.extra.get('failed', {}) and list(rec.metrics) == ['OUT:pin:slew_ps']
+          and 'no 50 % crossing' in out_ and 'failed' in out_.split('each scope unit alone')[-1]
+          and js == '{"m": [1.0, null], "x": null}')
+    from . import monitor as _MON
+    from .ir import Device as _Dev
+    devs = [_Dev('MXA/MM0', 'M', {'d': 'NET1:3', 's': 'VSS', 'g': 'A', 'b': 'VSS'}, 'nmos_rvt')]
+    nof = lambda x: {'NET1:3': 'NET1'}.get(x, x)
+    check('monitor: names are case-insensitive (v(xdut.net1) finds NET1; mxa/mm0:d finds MXA/MM0)',
+          _MON.anchor('net1', devs, nof, []) == ('pin', 'MXA/MM0', 'd') and
+          _MON.anchor('mxa/mm0:d', devs, nof, []) == ('pin', 'MXA/MM0', 'd'))
+    from .gui import manage as _MG                       # the What-if tab's "remove all" change files
+    with _tf.TemporaryDirectory() as tdm:
+        tdm = Path(tdm)
+        (tdm / 'configs' / 'whatif' / 'gui').mkdir(parents=True)
+        for n in ('a', 'b'):
+            (tdm / 'configs' / 'whatif' / 'gui' / f'{n}.yaml').write_text('mode: reduced\n')
+        (tdm / 'configs' / 'run.yaml').write_text('name: x\n')
+        try:
+            _MG.delete_changes(tdm, ['configs/run.yaml'])
+            refused = False
+        except ValueError:
+            refused = True
+        r = _MG.delete_changes(tdm, ['configs/whatif/gui/a.yaml', 'configs/whatif/gui/b.yaml'])
+        check('GUI: "remove all" change files go to one trash entry; a run config is refused',
+              refused and r.get('moved') == 2 and not list((tdm / 'configs' / 'whatif' / 'gui').glob('*.yaml'))
+              and (tdm / 'configs' / 'run.yaml').exists())
+
+
+def _reuse_checks(check) -> None:
+    """reuse safety: reused netlists keep their bytes when the other run rebuilds; a changed file is never reused;
+    a nested .lib corner is in the simulation key; linked results of a run simulated again are not trusted"""
+    import tempfile
+    import threading
+    from . import netcache as NC, filehash
+    from .sim import spectre as SP
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        a, b = tmp / 'runs' / 'a', tmp / 'runs' / 'b'
+        a.mkdir(parents=True)
+        (a / 'x.sp').write_text('R1 a b 1\n')
+        NC.save(a, 'K', ['x.sp'], {'v': 1})
+        NC.use(a, b, 'K')
+        check('reuse: netlists of another run are used here (same bytes)', (b / 'x.sp').read_text() == 'R1 a b 1\n'
+              and NC._ok(b, 'K') is not None)
+        NC.unlink_links(a)                               # the other run builds again, with other settings
+        (a / 'x.sp').write_text('R1 a b 2\n')
+        NC.save(a, 'K2', ['x.sp'], {'v': 2})
+        check('reuse: a rebuild of the other run does not change the netlists reused here',
+              (b / 'x.sp').read_text() == 'R1 a b 1\n' and NC._ok(b, 'K') is not None)
+        (b / 'x.sp').unlink()
+        (b / 'x.sp').write_text('R1 a b 3\n')
+        check('reuse: a netlist changed after it was written is not reused', NC._ok(b, 'K') is None)
+        # a folder (the schematic) is cached file by file: each file has a digest, is hard-linked, never linked whole
+        c, e, o = tmp / 'runs' / 'c', tmp / 'runs' / 'e', tmp / 'runs' / 'other'
+        (c / 'tol0.3' / 'schematic').mkdir(parents=True)
+        (c / 'tol0.3' / 'schematic' / 'top.svg').write_text('<svg>A</svg>')
+        NC.save(c, 'KS', ['tol0.3/schematic'], {'v': 1})
+        files = __import__('json').loads((c / NC.MANIFEST).read_text())['files']
+        (o / 'schematic').mkdir(parents=True)                 # e: an old reuse left a folder linked into "other"
+        (o / 'schematic' / 'top.svg').write_text('<svg>OTHER</svg>')
+        (e / 'tol0.3').mkdir(parents=True)
+        (e / 'tol0.3' / 'schematic').symlink_to(o / 'schematic', target_is_directory=True)
+        NC.use(c, e, 'KS')
+        ok_link = (not (e / 'tol0.3' / 'schematic').is_symlink() and
+                   (e / 'tol0.3' / 'schematic' / 'top.svg').read_text() == '<svg>A</svg>' and
+                   (o / 'schematic' / 'top.svg').read_text() == '<svg>OTHER</svg>')
+        NC.unlink_links(c)                                    # c draws again: e keeps its bytes
+        (c / 'tol0.3' / 'schematic' / 'top.svg').write_text('<svg>B</svg>')
+        NC.save(c, 'KS2', ['tol0.3/schematic'], {'v': 2})
+        (e / 'tol0.3' / 'schematic' / 'top.svg').unlink()
+        (e / 'tol0.3' / 'schematic' / 'top.svg').write_text('<svg>changed</svg>')
+        check('reuse: a schematic folder is cached file by file (digests); an old linked folder is unlinked, never '
+              'written through; a changed drawing is not trusted',
+              files == ['tol0.3/schematic/top.svg'] and ok_link and NC._ok(e, 'KS') is None)
+        SP.REUSE_INDEX.clear()
+        src_, rd, rd2 = tmp / 'runs' / 's0', tmp / 'runs' / 'r1', tmp / 'runs' / 'r2'
+        for x in (src_, rd, rd2):
+            (x / 'raw').mkdir(parents=True)
+            (x / 'tb.sp').write_text('.tran 1p 1n\n.end\n')
+        (src_ / 'tb.mt0').write_text('d 1\n')
+        (src_ / '.reuse_key').write_text(SP.reuse_key(src_, 'tb.sp'))
+        SP.REUSE_INDEX[SP.reuse_key(rd, 'tb.sp')] = str(src_)
+        old = SP.REUSE
+        SP.REUSE = False
+        off = SP._try_reuse(rd, 'tb.sp', 'k')
+        SP.REUSE = True
+        on = SP._try_reuse(rd2, 'tb.sp', 'k')
+        SP.REUSE = old
+        SP.REUSE_INDEX.clear()
+        check('reuse: discovery.reuse false (REUSE off) never links another run\'s simulation; on, it does',
+              off is False and not (rd / '.reused_from').exists() and on and (rd2 / '.reused_from').exists())
+        d = tmp / 'sim'
+        d.mkdir()
+        (tmp / 'corner_tt.lib').write_text('.param vt=0.30\n')
+        (tmp / 'wrap.inc').write_text(f".lib '{tmp / 'corner_tt.lib'}' tt\n")
+        (d / 'tb.sp').write_text(f'.include "{tmp / "wrap.inc"}"\n.tran 1p 1n\n.end\n')
+        k1, s1 = SP.reuse_key(d, 'tb.sp'), SP._key(d, 'tb.sp')
+        (tmp / 'corner_tt.lib').write_text('.param vt=0.35\n')
+        check('reuse: a .lib corner file included by an include changes the simulation keys',
+              SP.reuse_key(d, 'tb.sp') != k1 and SP._key(d, 'tb.sp') != s1)
+        src, dst = tmp / 'srcsim', tmp / 'dstsim'
+        src.mkdir(); dst.mkdir()
+        (src / '.reuse_key').write_text('v3:aaa')
+        (dst / '.reuse_key').write_text('v3:aaa')
+        (dst / '.reused_from').write_text(str(src) + '\n')
+        ok1 = SP._linked_ok(dst)
+        (src / '.reuse_key').write_text('v3:bbb')          # the other run simulated something else since
+        check('reuse: linked results are dropped when the other run simulated again', ok1 and not SP._linked_ok(dst))
+        fs = []
+        for i in range(8):
+            f = tmp / f'h{i}.txt'
+            f.write_text(str(i) * 1000)
+            fs.append(f)
+        out, errs = {}, []
+
+        def work(f):
+            try:
+                out[f.name] = filehash.of(f)
+            except Exception as e:
+                errs.append(e)
+        th = [threading.Thread(target=work, args=(f,)) for f in fs for _ in range(3)]
+        [t.start() for t in th]
+        [t.join() for t in th]
+        check('reuse: file hashes from several threads at once', not errs and len(set(out.values())) == 8)
+        # 0c: GUI / prompt / testbench details
+        from . import block as BL
+        from .gui import manage, project, lookup
+        (tmp / 'inc_save.sp').write_text('.save v(x)\n')
+        check('block: a commented save does not count; a save in an included file does',
+              not BL._own_saves('* .save v(a)\nR1 a 0 1 $ save=all\n') and
+              BL._own_saves(f'.include "{tmp / "inc_save.sp"}"\n'))
+        root = tmp / 'proj'
+        (root / 'configs' / 'whatif').mkdir(parents=True)
+        (root / 'configs' / 'keep.yaml').write_text('name: k\n')
+        try:
+            manage.delete_change(root, 'configs/whatif/../keep.yaml')
+            ok = False
+        except ValueError:
+            ok = (root / 'configs' / 'keep.yaml').exists()
+        check('gui: a change-file path that leaves configs/whatif/ is refused', ok)
+        (tmp / 'n.dspf').write_text('*|DSPF 1.3\n*|NET A 1f\n*|NET b_2 2f\n*|NET A 1f\n')
+        check('gui: every net name of a DSPF (for an event-config source)', lookup._dspf_nets(tmp / 'n.dspf') == ['A', 'b_2'])
+        src = (Path(project.__file__)).read_text()
+        check('gui: the what-if prompt keeps its answer format', "('Then list your ASSUMPTIONS (only small ones" in src)
+    # 0d: compact waveforms, bisected windows
+    from .sim import psf
+    with tempfile.TemporaryDirectory() as tmp:
+        f = Path(tmp) / 'w.tran'
+        f.write_text('HEADER\nTRACE\n"time" "s"\n"a" "V"\nVALUE\n' +
+                     ''.join(f'"time" {i * 1e-12}\n"a" {i * 0.1}\n' for i in range(5)) + 'END\n')
+        w1, w2 = psf.read_tran(f), psf.read_tran(f, compact=True)
+        check('psf: compact columns hold the same values', list(w2['a']) == w1['a'] and list(w2['time']) == w1['time'])
+        check('psf: window by bisection', psf.window(w2['time'], w2['a'], 1e-12, 3e-12) == w1['a'][1:4])
 
 
 def _block_checks(check) -> None:

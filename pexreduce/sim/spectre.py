@@ -53,11 +53,21 @@ if _LIBS and os.path.isdir(_LIBS):                 # extra libraries only where 
 
 
 def subckt_ports(netlist, name: str) -> List[str]:
-    text = Path(netlist).read_text(errors='replace')
-    m = re.search(r'(?im)^\.subckt\s+' + re.escape(name) + r'\s+(.*?)\n(?!\+)', text, re.S)
-    if not m:
-        raise ValueError(f'subckt {name} not found in {netlist}')
-    return re.sub(r'\n\+', ' ', m.group(1)).split()
+    """the port list of `.subckt name` (its line + the `+` lines after it); reads only up to it (the netlist can
+    be GBs)"""
+    pat = re.compile(r'(?i)^\.subckt\s+' + re.escape(name) + r'(\s.*)?$')
+    with open(netlist, errors='replace') as f:
+        for ln in f:
+            m = pat.match(ln.rstrip('\r\n'))
+            if not m:
+                continue
+            words = (m.group(1) or '').split()
+            for nx in f:
+                if not nx.startswith('+'):
+                    break
+                words += nx[1:].split()
+            return words
+    raise ValueError(f'subckt {name} not found in {netlist}')
 
 
 def _port_case(s: str, upper: dict) -> str:
@@ -149,6 +159,11 @@ def deck(netlist, event: Event, workdir, saves: Iterable[str] = (), save_all: bo
 
 
 REUSE = False     # set by the runner: skip a simulation whose deck and inputs are unchanged
+REUSE_INDEX: dict = {}  # set by the runner: reuse key -> another run's sim folder with results (sim/reuse.py)
+RERUN: set = set()      # set by the runner: sim folders (resolved) to simulate again whatever the caches say
+LINKED: list = []       # (sim folder, the folder its results were linked from), this process
+REUSE_KEY_VERSION = 'v4:'  # another formula: older keys are recomputed (sim/reuse.py)
+_REUSE_BIG = 64 << 20   # an include above this size counts by path + size + time, below by its content
 
 
 INCLUDE = re.compile(r'(?im)^(\s*\.?(?:include|inc|lib))(\s+)(["\']?)([^"\'\s]+)(["\']?)')
@@ -159,6 +174,21 @@ def includes(text: str) -> List[str]:
     return [m.group(4) for m in INCLUDE.finditer(text)]
 
 
+def include_tree(text: str, here: Path, depth: int = 0, seen=None) -> List[Path]:
+    """every file the deck reads, nested includes / .lib files too (a file above _REUSE_BIG is not opened)"""
+    seen = set() if seen is None else seen
+    out = []
+    for inc in includes(text):
+        p = Path(inc) if Path(inc).is_absolute() else here / inc
+        if not p.exists() or p.resolve() in seen:
+            continue
+        seen.add(p.resolve())
+        out.append(p)
+        if depth < 8 and p.is_file() and p.stat().st_size <= _REUSE_BIG:
+            out += include_tree(p.read_text(errors='replace'), p.parent, depth + 1, seen)
+    return out
+
+
 def _key(workdir: Path, name: str = 'tb.scs', extra=()) -> str:
     """the deck text, the simulator args, size + time of every file it includes, and the CONTENT of the extra files
     (netlists the tool rewrites on every run: same content, same key)"""
@@ -166,11 +196,13 @@ def _key(workdir: Path, name: str = 'tb.scs', extra=()) -> str:
     tb = (workdir / name).read_text() + ' '.join(ARGS)
     h = hashlib.sha256(tb.encode())
     extra = [str(Path(x).resolve()) for x in extra]
-    for inc in includes(tb):
-        p = Path(inc) if Path(inc).is_absolute() else workdir / inc
-        if p.exists() and str(p.resolve()) not in extra:
+    for p in include_tree(tb, workdir):                  # nested includes / .lib corners too
+        if str(p.resolve()) not in extra:
             st = p.stat()
-            h.update(f'{inc}:{st.st_size}:{st.st_mtime_ns}'.encode())
+            if st.st_size <= (1 << 20):                  # a small file (models, a corner .lib): by content
+                h.update(str(p).encode() + p.read_bytes())
+            else:
+                h.update(f'{p}:{st.st_size}:{st.st_mtime_ns}'.encode())
     for inc in extra:
         p = Path(inc)
         if p.exists():
@@ -181,12 +213,131 @@ def _key(workdir: Path, name: str = 'tb.scs', extra=()) -> str:
     return h.hexdigest()
 
 
+def reuse_key(workdir: Path, name: str = 'tb.scs') -> str:
+    """a key of what the simulation reads that does not depend on where the run folder is: the deck with every include
+    replaced by the file's content hash (large files, e.g. the DSPF: path + size + time), the simulator args"""
+    import hashlib
+    text = (workdir / name).read_text(errors='replace')
+
+    def tok(inc, here, depth):
+        p = Path(inc) if Path(inc).is_absolute() else here / inc
+        if not p.exists():
+            return f'@missing:{inc}'
+        st = p.stat()
+        if st.st_size > _REUSE_BIG:                    # by content too (cached: filehash), so a copy matches
+            from .. import filehash
+            return '@sha:' + filehash.of(p)
+        data = p.read_bytes()
+        body = data.decode('utf-8', 'replace')
+        if depth < 8 and INCLUDE.search(body):           # its own includes / .lib by content too (path-free)
+            body = INCLUDE.sub(lambda m: m.group(1) + m.group(2) + tok(m.group(4), p.parent, depth + 1), body)
+            data = body.encode()
+        return '@sha:' + hashlib.sha256(data).hexdigest()
+    text = INCLUDE.sub(lambda m: m.group(1) + m.group(2) + tok(m.group(4), workdir, 0), text)
+    return REUSE_KEY_VERSION + hashlib.sha256((text + ' '.join(ARGS)).encode()).hexdigest()
+
+
+def _has_results(d: Path, name: str) -> bool:
+    if name == 'tb.scs':
+        return (d / 'raw/tran.tran.tran').exists()
+    return (d / 'raw').is_dir() and bool(list(d.glob(Path(name).stem + '.mt*')))
+
+
+def _try_reuse(workdir: Path, name: str, key: str) -> bool:
+    """same inputs as another run's simulation (REUSE_INDEX): link its results here instead of simulating.
+    REUSE off (discovery.reuse: false): never, as for this folder's own results"""
+    if not REUSE or not REUSE_INDEX or workdir.resolve() in RERUN:
+        return False
+    rk = reuse_key(workdir, name)
+    src = REUSE_INDEX.get(rk)
+    if src is None or Path(src).resolve() == workdir.resolve() or not _has_results(Path(src), name):
+        return False
+    try:                                                 # the index is from the start of this run: still so?
+        if (Path(src) / '.reuse_key').read_text() != rk or (Path(src) / '.reused_from').exists():
+            return False
+    except OSError:
+        return False
+    import os
+    import shutil
+    src = Path(src).resolve()
+    for e in sorted(src.iterdir()):
+        if e.name in (name, '.cache_key', '.reuse_key', '.reused_from') or e.suffix in ('.scs',) or \
+                e.name.endswith(tuple(SPICE_EXT)):
+            continue
+        dst = workdir / e.name
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        os.symlink(str(e), str(dst))
+    (workdir / '.cache_key').write_text(key)
+    (workdir / '.reuse_key').write_text(rk)
+    (workdir / '.reused_from').write_text(str(src) + '\n')
+    LINKED.append((str(workdir), str(src)))
+    return True
+
+
+def _linked_ok(workdir: Path) -> bool:
+    """results linked from another run are still that run's results for the same inputs (it may have simulated again
+    since, writing new results behind the links)"""
+    rf = workdir / '.reused_from'
+    if not rf.exists():
+        return True
+    try:
+        src = Path(rf.read_text().strip())
+        return (src / '.reuse_key').read_text() == (workdir / '.reuse_key').read_text()
+    except OSError:
+        return False
+
+
+def _done(workdir: Path, name: str, key: str) -> None:
+    (workdir / '.cache_key').write_text(key)
+    (workdir / '.reuse_key').write_text(reuse_key(workdir, name))
+    rf = workdir / '.reused_from'
+    if rf.exists():
+        rf.unlink()
+
+
+def _unlink_links(workdir: Path) -> None:
+    """results linked from another run: removed before simulating here (spectre must not write into that run)"""
+    for e in workdir.iterdir() if workdir.is_dir() else []:
+        if e.is_symlink():
+            e.unlink()
+
+
+def _clear(workdir: Path, name: str) -> None:
+    """before simulating: no result, key or log of an earlier run stays next to the new one (a failed or renamed
+    analysis would otherwise leave old waveforms / measures that look valid)"""
+    import shutil
+    _unlink_links(workdir)
+    for f in ('.cache_key', '.reuse_key', '.reused_from', 'spectre.log'):
+        if (workdir / f).exists():
+            (workdir / f).unlink()
+    if (workdir / 'raw').is_dir():
+        shutil.rmtree(workdir / 'raw')
+    stem = Path(name).stem
+    for f in workdir.glob(stem + '.m*'):                  # .mt0 / .measure of this deck
+        if f.is_file() and re.fullmatch(r'\.(mt\d+|measure)', f.suffix):
+            f.unlink()
+
+
+def tran_file(workdir) -> Optional[Path]:
+    """the transient result of the last run in workdir/raw (one file after _clear; else the newest)"""
+    raw = Path(workdir) / 'raw'
+    fs = [f for f in raw.glob('*.tran*') if f.is_file()] if raw.is_dir() else []
+    return max(fs, key=lambda f: f.stat().st_mtime) if fs else None
+
+
 def run(workdir) -> None:
     workdir = Path(workdir)
     key = _key(workdir)
     kf, raw = workdir / '.cache_key', workdir / 'raw/tran.tran.tran'
-    if REUSE and kf.exists() and raw.exists() and kf.read_text() == key:
+    if REUSE and workdir.resolve() not in RERUN and kf.exists() and raw.exists() and kf.read_text() == key and \
+            _linked_ok(workdir):
         return
+    if _try_reuse(workdir, 'tb.scs', key):
+        return
+    _clear(workdir, 'tb.scs')
     try:
         r = subprocess.run([SPECTRE, 'tb.scs', *ARGS, '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
                            cwd=workdir, env=_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
@@ -194,7 +345,7 @@ def run(workdir) -> None:
         raise RuntimeError(f'spectre not found ({SPECTRE}): put it on PATH or set PEXREDUCE_SPECTRE=/path/to/spectre')
     if r.returncode != 0:
         raise RuntimeError(f'spectre failed in {workdir}, see spectre.log')
-    kf.write_text(key)
+    _done(workdir, 'tb.scs', key)
 
 
 def waveforms(workdir) -> Dict[str, List[float]]:
@@ -211,8 +362,12 @@ def run_testbench(workdir, name: str, depends=()) -> None:
     workdir = Path(workdir)
     key = _key(workdir, name, depends)
     kf = workdir / '.cache_key'
-    if REUSE and kf.exists() and kf.read_text() == key and list(workdir.glob(Path(name).stem + '.mt*')):
+    if REUSE and workdir.resolve() not in RERUN and kf.exists() and kf.read_text() == key and \
+            list(workdir.glob(Path(name).stem + '.mt*')) and _linked_ok(workdir):
         return
+    if _try_reuse(workdir, name, key):
+        return
+    _clear(workdir, name)
     try:
         r = subprocess.run([SPECTRE, name, *ARGS, '-format', 'psfascii', '-raw', 'raw', '+log', 'spectre.log'],
                            cwd=workdir, env=_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
@@ -220,7 +375,7 @@ def run_testbench(workdir, name: str, depends=()) -> None:
         raise RuntimeError(f'spectre not found ({SPECTRE}): put it on PATH or set PEXREDUCE_SPECTRE=/path/to/spectre')
     if r.returncode != 0:
         raise RuntimeError(f'spectre failed in {workdir}, see spectre.log')
-    kf.write_text(key)
+    _done(workdir, name, key)
 
 
 def measures(workdir, name: str) -> Dict[str, Optional[float]]:
@@ -264,6 +419,15 @@ def parse_mt(text: str, where: str = '.mt0') -> Dict[str, Optional[float]]:
             continue
         out[n] = num(v)
     return out
+
+
+def save_lines(nodes, spice: bool, keep_all: bool = False) -> List[str]:
+    """save statements for these node paths (Spectre syntax, switched in from a SPICE deck); monitor:.
+    keep_all: also every node, as without save statements (an explicit save makes Spectre save only those)"""
+    body = ['save ' + ' '.join(_esc(n) for n in nodes[i:i + 50]) for i in range(0, len(nodes), 50)]
+    if keep_all and body:
+        body.insert(0, 'saveOpts options save=allpub')
+    return (['simulator lang=spectre'] + body + ['simulator lang=spice']) if (spice and body) else body
 
 
 def init_lines(instance: str, items, mode: str, spice: bool) -> List[str]:

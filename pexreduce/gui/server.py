@@ -19,7 +19,7 @@ GET  /api/history?config=     explain / what-if calls of that run (newest first)
 GET  /api/changes?config=     change files under configs/whatif/ (mine = written for this design)
 POST /api/change/save        {name, text}: pasted change file -> configs/whatif/gui/<time>_<name>.yaml (logged)
 POST /api/prompt             {config, kind: config|whatif, request, picks, names, polygon, fix: {text, error}}
-POST /api/delete             {what: config|results|change|calls|trash, ...}: move to trash/ (refused while a job runs)
+POST /api/delete             {what: config|results|change|changes|calls|trash, ...}: move to trash/ (refused while a job runs)
 GET  /api/trash              trash size
 POST /api/jobs also takes kind explain {config, stage, mode} and whatif {config, changes, check}.
 
@@ -52,16 +52,19 @@ def make_handler(root: Path, queue: Queue, token: str, port: int):
         def log_message(self, fmt, *a):          # quiet console
             pass
 
-        def _send(self, code, body: bytes, ctype='application/json; charset=utf-8'):
+        def _send(self, code, body: bytes, ctype='application/json; charset=utf-8', csp=None):
             self.send_response(code)
             self.send_header('Content-Type', ctype)
+            if csp:                                      # an SVG opened on its own: no script runs in it
+                self.send_header('Content-Security-Policy', csp)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(body)
 
         def _json(self, obj, code=200):
-            self._send(code, json.dumps(obj).encode())
+            from ..report import finite                  # a NaN in old history files: null, not invalid JSON
+            self._send(code, json.dumps(finite(obj)).encode())
 
         def _err(self, code, msg):
             self._json({'error': msg}, code)
@@ -97,7 +100,7 @@ def make_handler(root: Path, queue: Queue, token: str, port: int):
                     return self._json(dict(root=str(root), configs=project.configs(root)))
                 if path == '/api/config':
                     p = (root / q.get('path', '')).resolve()
-                    if root.resolve() not in p.parents or not p.is_file():
+                    if root.resolve() not in p.parents or not p.is_file() or p.suffix not in ('.yaml', '.yml'):
                         return self._err(404, 'no such config')
                     return self._json(dict(project.config_info(root, p), text=p.read_text()))
                 if path == '/api/jobs':
@@ -106,6 +109,24 @@ def make_handler(root: Path, queue: Queue, token: str, port: int):
                     cfg = self._cfg(q.get('config', ''))
                     fn = project.stages if path == '/api/stages' else project.history
                     return self._json(fn(root, cfg))
+                if path == '/api/reuse':                  # Run page: Search existing results
+                    cfg = self._cfg(q.get('config', ''))
+                    return self._json(project.reuse_status(root, cfg, q.get('external') == '1',
+                                                           [d for d in q.get('dirs', '').split(',') if d.strip()]))
+                if path == '/api/names':                  # Name lookup tab
+                    from . import lookup
+                    cfg = self._cfg(q.get('config', ''))
+                    return self._json(lookup.search(root, cfg, q.get('q', ''), q.get('event', ''), q.get('tol', '')))
+                if path == '/api/names/complete':         # Name lookup: autocomplete
+                    from . import lookup
+                    cfg = self._cfg(q.get('config', ''))
+                    return self._json(lookup.complete(root, cfg, q.get('q', ''), q.get('event', ''), q.get('tol', '')))
+                if path == '/api/locate':
+                    from . import lookup
+                    cfg = self._cfg(q.get('config', ''))
+                    return self._json(lookup.locate(root, cfg, q.get('event', ''), q.get('tol', ''),
+                                                    q.get('view', 'reduced'), q.get('kind', 'net'), q.get('name', ''),
+                                                    [x for x in q.get('nodes', '').split(',') if x]))
                 if path == '/api/trash':
                     return self._json(manage.trash_info(root))
                 if path == '/api/changes':
@@ -133,7 +154,20 @@ def make_handler(root: Path, queue: Queue, token: str, port: int):
             ctype = mimetypes.guess_type(f.name)[0] or 'text/plain'
             if f.suffix in ('.sp', '.cdl', '.yaml', '.yml', '.log', '.md', '.csv', '.scs', '.dspf'):
                 ctype = 'text/plain; charset=utf-8'
-            return self._send(200, f.read_bytes(), ctype)
+            csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:" if f.suffix == '.svg' else None
+            size = f.stat().st_size
+            if size <= (8 << 20):
+                return self._send(200, f.read_bytes(), ctype, csp)
+            self.send_response(200)                      # a large file (a DSPF, a netlist): in chunks, never whole
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', 'no-store')
+            if csp:
+                self.send_header('Content-Security-Policy', csp)
+            self.end_headers()
+            with open(f, 'rb') as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b''):
+                    self.wfile.write(chunk)
 
         # ---------------------------------------------------------------- POST
         def do_POST(self):
@@ -155,8 +189,7 @@ def make_handler(root: Path, queue: Queue, token: str, port: int):
                 if path == '/api/config/levels':           # write the run levels into the config itself
                     if any(j.state in ('running', 'queued') for j in queue.jobs.values()):
                         return self._err(409, 'a job is running; save the levels when it has finished')
-                    self._cfg(body['config'])
-                    return self._json(project.save_levels(root, body['config'], body.get('levels') or {}))
+                    return self._json(project.save_levels(root, self._cfg(body['config']), body.get('levels') or {}))
                 if path == '/api/delete':                  # moves to trash/ (see manage.py)
                     if any(j.state in ('running', 'queued') for j in queue.jobs.values()):
                         return self._err(409, 'a job is running; remove things when it has finished')
@@ -167,6 +200,8 @@ def make_handler(root: Path, queue: Queue, token: str, port: int):
                         return self._json(manage.delete_results(root, self._cfg(body['config'])))
                     if w == 'change':
                         return self._json(manage.delete_change(root, body.get('path', '')))
+                    if w == 'changes':
+                        return self._json(manage.delete_changes(root, body.get('paths') or []))
                     if w == 'calls':
                         return self._json(manage.remove_calls(root, self._cfg(body['config']), body.get('pages') or None,
                                                               body.get('kind')))

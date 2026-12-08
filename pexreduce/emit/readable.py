@@ -41,7 +41,7 @@ CROSS_CC_GROUND = 1e-17   # F: couplings between two instances' internals below 
 
 def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[CdlInfo] = None,
           blocks: Optional[list] = None, notes: Optional[List[str]] = None,
-          node_map: Optional[Dict[str, str]] = None) -> Path:
+          node_map: Optional[Dict[str, str]] = None, node_paths: Optional[Dict[str, str]] = None) -> Path:
     """node_map (filled if given): net -> hierarchical node path inside the top subckt, e.g.
     'RDEC_CLK2:drv' (top level) or 'XFF0.MH:n' (inside an instance subckt)."""
     path = Path(path)
@@ -150,6 +150,10 @@ def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[C
         note = f'  $ {role}' + (f'; tied: {", ".join(tied_note)}' if tied_note else '')
         inst_lines[inst] = (f'{inst} {" ".join(pins[p] for p in order)} {sname}{note}', role, devs)
 
+    if node_paths is not None:                           # every node of red -> its path in this netlist (monitor:)
+        for n in red.nodes:
+            o = _owner(n)
+            node_paths[n] = f'{o}.{n.split("/", 1)[1]}' if (o in insts and n not in exported[o]) else n
     if node_map is not None:
         for n, nd in red.nodes.items():
             if nd.net in node_map:

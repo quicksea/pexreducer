@@ -130,3 +130,29 @@ button.mini.danger { color:var(--red); border-color:#e7b4b4; }
 .pathrow code.sel { user-select:all; font-size:12px; word-break:break-all; }
 .pill.mode { background:#ece6f8; color:#6a46b8; font-weight:600; }   /* block-mode config */
 td.fail { color:var(--red); font-weight:600; }
+.sch svg text.hl { fill: #c4001d; font-weight: 700; }
+button.mini.on { background: #257de0; color: #fff; }
+.lvchip { display:inline-block; margin:2px 4px 2px 0; padding:1px 8px; border-radius:10px; font-size:12px; cursor:pointer;
+  border:1.5px solid var(--c); color:#191919; background:#fff; user-select:none; }
+.lvchip.on { background:var(--c); color:#fff; }
+.lvgrid td.found { font-size:12px; max-width:340px; }
+
+tr.grp.fold{cursor:pointer;user-select:none}
+tr.grp.fold:hover td{background:#eef3fa}
+tr.grp.fold .farr{display:inline-block;width:1em;color:#3b6fb6}
+
+.wmarkfig{outline:3px solid #e83a3a;outline-offset:4px;transition:outline-color 0.4s}
+
+.sch g.hot polyline:not(.rsym){stroke:#d22;stroke-width:2.2}
+.sch g.hot text{fill:#d22}
+.sch g.hot circle{fill:#d22}
+.sch g.still polyline:not(.rsym){stroke:#1f6fd1}
+.sch g.still text{fill:#1f6fd1}
+.sch g.still circle{fill:#1f6fd1}
+.togk{margin-bottom:4px}
+.togk .flv{font-size:12px;padding:1px 4px;width:4em}
+.jprog{display:flex;align-items:center;gap:10px;margin:8px 0}
+.jprog.hidden{display:none}
+.pbar{flex:0 0 260px;height:10px;background:#e6ebf2;border-radius:5px;overflow:hidden}
+.pfill{height:100%;width:2%;background:#3b6fb6;border-radius:5px;transition:width .6s}
+.jprog .ptext{font-size:12px}

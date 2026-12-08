@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Iterator, List
 
-from ..ir import Cap, Circuit, Device, Net, Node, Res, spice_value
+from ..ir import Cap, Circuit, Device, Net, Node, Res, shared_params, spice_value
 
 _PAREN = re.compile(r'\((.*)\)')
 _ATTR = re.compile(r'\$(\w+)=(\S+)')
@@ -118,7 +118,8 @@ def read(path, ground: str = 'VSS') -> Circuit:
         elif c0 == 'M':
             tok = line.split()
             tok[1:5] = [_I(x) for x in tok[1:5]]
-            params = dict(p.split('=', 1) for p in tok[6:] if '=' in p)
+            params = shared_params(dict(p.split('=', 1) for p in tok[6:] if '=' in p))
+            tok[5] = _I(tok[5])
             ckt.devices.append(Device(tok[0], 'M', dict(d=tok[1], g=tok[2], s=tok[3], b=tok[4]),
                                       tok[5], params))
     if ckt is None:

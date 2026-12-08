@@ -8,6 +8,7 @@ Only commands built by `build_cmd` are run (no free-form shell): run (P1); expla
 from __future__ import annotations
 import itertools
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -26,6 +27,7 @@ def build_cmd(kind: str, args: dict, root: Path) -> List[str]:
         if args.get('no_verify'):
             argv.append('--no-verify')
         from ..config import LEVELS
+        RERUN_NAMES = LEVELS + ('netlists', 'source')
         for key, opt in (('sim', '--sim'), ('netlists', '--netlists')):
             v = args.get(key)
             if v is None:
@@ -34,6 +36,18 @@ def build_cmd(kind: str, args: dict, root: Path) -> List[str]:
             if any(x not in LEVELS for x in v):
                 raise ValueError(f'{key}: levels are {", ".join(LEVELS)}')
             argv += [opt, ','.join(v) or 'none']
+        rr = [str(x).lower() for x in (args.get('rerun') or [])]
+        if any(x not in RERUN_NAMES for x in rr):          # the same names as the CLI's --rerun
+            raise ValueError(f'rerun: netlists, source (internal events) or levels {", ".join(LEVELS)}')
+        if rr:
+            argv += ['--rerun', ','.join(rr)]
+        if args.get('reuse_external'):                 # "also search other folders": existing folders only
+            dirs = [str(x).strip() for x in (args.get('reuse_from') or []) if str(x).strip()]
+            res = [str((root / d).resolve()) if not Path(d).is_absolute() else d for d in dirs]
+            bad = [d for d in res if not Path(d).is_dir()]
+            if bad:
+                raise ValueError(f'reuse_from: not a folder: {", ".join(bad)}')
+            argv += ['--reuse-from', *res]
         ev = [str(e) for e in (args.get('events') or []) if str(e).strip()]
         if ev:
             argv += ['--events', *ev]
@@ -41,10 +55,15 @@ def build_cmd(kind: str, args: dict, root: Path) -> List[str]:
     if kind == 'explain':                            # P2: one stage (or the stage list), reduced or polygon level
         if args.get('list'):
             return ['explain', cfg, '--list']
-        stage = int(args.get('stage'))
         mode = args.get('mode', 'reduced')
         if mode not in ('reduced', 'polygon', 'pi'):
             raise ValueError(f'mode: polygon, reduced or pi, not {mode!r}')
+        if args.get('net'):                          # an input net (or any net by name)
+            net = str(args['net'])
+            if not re.match(r'^[A-Za-z0-9_./<>\[\]:@#$-]+$', net):
+                raise ValueError(f'net name {net!r}: letters, digits and _ . / < > [ ] : @ # $ - only')
+            return ['explain', cfg, '--net', net] + (['--mode', mode] if mode != 'reduced' else [])
+        stage = int(args.get('stage'))
         return ['explain', cfg, '--stage', str(stage)] + (['--mode', mode] if mode != 'reduced' else [])
     if kind == 'whatif':                             # P2: a change file; check = never simulate
         ch = _inside(root, args.get('changes', ''), must_exist=True, suffix=('.yaml', '.yml'))

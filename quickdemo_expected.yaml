@@ -8,6 +8,10 @@ runs:                       # worst |error| vs the full DSPF, per level (summary
   dff4_clk2q_tt0p5v_0c:      {pathcut: 0.002, polygon: 0.002, "0.3": 1.125}
   addtree2_p0rise_tt0p5v_0c: {pathcut: 0.614, polygon: 0.614, "0.3": 0.554}
   vendfsm_block_tt0p5v_0c:   {polygon: 0.001, "0.3": 0.496}                  # block mode (whole netlist, own testbench)
+  vendfsm_int_clkn_vend_tt0p5v_0c: {polygon: 0.001, "0.3": 0.166}            # internal event: vs the cut's DSPF
+
+internal:                   # internal events (report.json): cut error, and each level vs the full DSPF before the cut
+  vendfsm_int_clkn_vend_tt0p5v_0c: {cut: 0.183, total: {polygon: 0.185, tol0.3: 0.236}}
 
 explains:                   # must finish without error (history.json)
   - {run: wldec6_a41_tt0p5v_0c,      stage: 3,  mode: reduced}

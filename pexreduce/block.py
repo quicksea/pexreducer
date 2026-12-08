@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import backends as B
+from . import config as C
 from .emit import spice
 from .reduce import lossless, netblock
 from .sim import spectre as SP                          # subckt_ports: netlist text only
@@ -43,12 +44,15 @@ class BlockEvent:
     Ports driven from inside the block (a drain / source on the port net) are outputs, the other signal ports inputs."""
     def __init__(self, ckt, supplies):
         sup = {s.upper() for s in supplies}
-        driven = set()
+        driven, touched = set(), set()
         for d in ckt.devices:
             for t in ('d', 's'):
                 n = ckt.net_of(d.terms[t]) or d.terms[t]
                 driven.add(str(n).upper())
-        sig = [p for p in ckt.ports if p.upper() not in sup]
+            for v in d.terms.values():
+                touched.add(str(ckt.net_of(v) or v).upper())
+        # a port on no transistor (an internal event's aggressor port: coupling only) is no logic input
+        sig = [p for p in ckt.ports if p.upper() not in sup and str(ckt.net_of(p) or p).upper() in touched]
         self.outputs = [p for p in sig if p.upper() in driven]
         self.sources = [p for p in sig if p.upper() not in driven]
         self.name = 'block'
@@ -143,7 +147,9 @@ def _depends(netlist: str) -> List[str]:
     p = Path(netlist)
     out = [str(p)]
     try:
-        for inc in SP.includes(p.read_text(errors='replace')[:200000]):
+        with open(p, errors='replace') as f:             # the head only (a DSPF can be GBs)
+            head = f.read(200000)
+        for inc in SP.includes(head):
             out.append(inc if Path(inc).is_absolute() else str(p.parent / inc))
     except OSError:
         pass
@@ -178,7 +184,108 @@ def pin_order_warning(tb_text: str, top: str, ports: List[str]) -> str:
     return ''
 
 
-def _testbench(SIM, cfg, level: str, netlist: str, wd: Path, init_items) -> str:
+def tb_instance(tb_text: str, top: str) -> Optional[str]:
+    """the instance name of `top` in the testbench (X... <pins> top), None if there is none"""
+    cur, lines = '', []
+    for ln in tb_text.splitlines() + ['']:
+        if ln.startswith('+'):
+            cur += ' ' + ln[1:]
+            continue
+        if cur:
+            lines.append(cur)
+        cur = ln
+    for ln in lines:
+        w = [x for x in ln.split() if '=' not in x]
+        if len(w) >= 2 and w[0][:1].upper() == 'X' and w[-1].upper() == top.upper():
+            return w[0]
+    return None
+
+
+def _monitor_nodes(cfg, ckt, levels, top, log) -> dict:
+    """monitor: -> {level: {name: saved node}} (block mode): the name's pin on each level's netlist, inside the
+    block's instance of the testbench; the CDL: the pin's net inside the drop-in wrapper (Xcdl)"""
+    from . import monitor as MON
+    names = cfg.get('monitor') or []
+    tb_text = Path(cfg['testbench']).read_text(errors='replace')
+    tb_nets = []                                         # testbench nodes, saved as they are on every level
+    if not names and not cfg.get('monitor_given'):       # default: what the .measure lines look at
+        tb_nets = MON.measure_nodes(tb_text)
+        if not tb_nets:
+            return {}
+        cfg['monitor'] = list(tb_nets)
+        log(f"   monitor: the .measure nodes of the testbench: {', '.join(tb_nets[:12])}"
+            f"{' ...' if len(tb_nets) > 12 else ''} (monitor: [] turns this off)")
+    if not names and not tb_nets:
+        return {}
+    inst = cfg.get('monitor_instance') or (cfg.get('init') or {}).get('instance') or tb_instance(tb_text, top)
+    if tb_nets:
+        pre = (inst + '.').upper() if inst else None
+        full_of = {n[len(pre):]: n for n in tb_nets if pre and n.upper().startswith(pre)}   # XDUT.<node>: a DUT node
+        names = list(full_of)
+        out = {L['level']: {n: n for n in tb_nets if not (pre and n.upper().startswith(pre))} for L in levels}
+        if not names:
+            return out
+        sub = _monitor_nodes(dict(cfg, monitor=names, monitor_given=True), ckt, levels, top, log)
+        for k, got in sub.items():                       # keyed as the .measure wrote it (xdut.wl0 with XDUT ...):
+            for n, x in got.items():                     # cfg['monitor'] holds that spelling
+                out.setdefault(k, {})[full_of[n]] = x
+        return out
+    if not inst:
+        log(f'   monitor: no instance of {top} found in the testbench; give monitor: {{instance: X..., nodes: [...]}}')
+        return {}
+    anc = {n: MON.anchor(n, ckt.devices, ckt.net_of, ckt.ports) for n in names}
+    miss = [n for n, a in anc.items() if a is None]
+    if miss:
+        log(f"   monitor: not in the DSPF: {', '.join(miss)}")
+    full = {d.name: d for d in ckt.devices}
+    out = {}
+    for L in levels:
+        k = L['level']
+        got = {}
+        if k == 'cdl' and not cfg.get('internal'):        # internal: the cdl level is the cut, same device names
+            from .gui import lookup as LK
+            subs = LK._cached(Path(cfg['input']['cdl']), LK._cdl)
+            for n, a in anc.items():
+                if a is None or subs is None:
+                    continue
+                net = a[1] if a[0] == 'port' else (ckt.net_of(MON.node(a, full)) or '')
+                c = LK.cdl_net(subs, cfg['input'].get('top') or top, net) if net else ''
+                if c:
+                    got[n] = f'{inst}.Xcdl.{c}'
+        else:
+            by = full if (k == 'dspf' or L.get('ckt') is None) else {d.name: d for d in L['ckt'].devices}
+            for n, a in anc.items():
+                nd = MON.node(a, by)
+                if nd is not None:
+                    got[n] = f'{inst}.{nd}'
+        out[k] = got
+    log(f"   monitor: {len(names) - len(miss)} name(s) saved in {inst} on {len(out)} level(s)")
+    return out
+
+
+def _own_saves(text: str, here: Path = Path('.'), depth: int = 0) -> bool:
+    """the testbench chooses what is saved itself (.save / save / save= options, here or in a file it includes; not
+    in a comment): leave it so"""
+    import re
+    from .sim import spectre as _sp
+    body = '\n'.join(ln.split('//')[0] for ln in text.splitlines()
+                     if not ln.lstrip().startswith(('*', '//')) and not ln.lstrip().startswith('$'))
+    body = re.sub(r'\s\$.*', '', body)                    # trailing $ comments
+    if re.search(r'(?im)^\s*(\.save\b|save\s)|\bsave\s*=', body):
+        return True
+    for inc in _sp.includes(body) if depth < 4 else []:
+        if '{NETLIST}' in inc:
+            continue
+        p = Path(inc) if Path(inc).is_absolute() else here / inc
+        if p.is_file() and p.stat().st_size < (8 << 20) and \
+                _own_saves(p.read_text(errors='replace'), p.parent, depth + 1):
+            return True
+    return False
+
+
+def _testbench(SIM, cfg, level: str, netlist: str, wd: Path, init_items, saves=(), keep_all: bool = True) -> str:
+    """keep_all: the monitor save lines do not narrow what Spectre saves (every node, as without them: the waveform
+    charts need the stage nets), unless the testbench chooses its saves itself"""
     tb = Path(cfg['testbench'])
     text = tb.read_text(errors='replace')
     if '{NETLIST}' not in text:
@@ -189,14 +296,25 @@ def _testbench(SIM, cfg, level: str, netlist: str, wd: Path, init_items) -> str:
     if init_items:
         ini = cfg['init']
         lines = SIM.init_lines(ini['instance'], init_items, ini.get('mode', 'nodeset'), spice_lang)
-        import re
-        m = list(re.finditer(r'(?im)^\s*\.end\s*$', text)) if spice_lang else []
-        at = m[-1].start() if m else len(text)
-        text = text[:at].rstrip('\n') + '\n* pexreduce init (' + level + ')\n' + '\n'.join(lines) + '\n' + text[at:]
+        text = _before_end(text, spice_lang, '* pexreduce init (' + level + ')', lines)
+    if saves and hasattr(SIM, 'save_lines'):              # monitor: the nodes of this level
+        ka = keep_all and not _own_saves(text, tb.parent)
+        try:
+            sl = SIM.save_lines(list(saves), spice_lang, keep_all=ka)
+        except TypeError:                                # a backend without keep_all
+            sl = SIM.save_lines(list(saves), spice_lang)
+        text = _before_end(text, spice_lang, '* pexreduce monitor (' + level + ')', sl)
     wd.mkdir(parents=True, exist_ok=True)
     name = tb.name
     _write_if_changed(wd / name, text)
     return name
+
+
+def _before_end(text: str, spice_lang: bool, head: str, lines: List[str]) -> str:
+    import re
+    m = list(re.finditer(r'(?im)^\s*\.end\s*$', text)) if spice_lang else []
+    at = m[-1].start() if m else len(text)
+    return text[:at].rstrip('\n') + '\n' + head + '\n' + '\n'.join(lines) + '\n' + text[at:]
 
 
 def _compare(ref: Dict[str, Optional[float]], got: Dict[str, Optional[float]], cfg) -> dict:
@@ -231,21 +349,40 @@ def main(cfg: dict, log=print) -> int:
     import yaml
     out = Path(cfg['output_dir'])
     out.mkdir(parents=True, exist_ok=True)
-    (out / 'config.resolved.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False))
+    (out / 'config.resolved.yaml').write_text(yaml.safe_dump(C.prune(cfg), sort_keys=False))
     SIM = B.use(cfg)
     miss = [f for f in ('run_testbench', 'measures', 'init_lines') if not hasattr(SIM, f)]
     if miss:
         raise SystemExit(f"simulator.backend {cfg['simulator']['backend']}: block mode needs {', '.join(miss)} "
                          '(see docs/PORT_HANDOFF.md)')
     SIM.REUSE = bool(cfg['discovery']['reuse'])
+    from .sim import reuse as REU
+    rr = set(cfg.get('rerun') or [])
+    REU.setup(SIM, cfg, [out / k / 'sim' for k in ('dspf', 'polygon', 'cdl') if k in rr] +
+              ([out / f'tol{float(t):g}' / 'sim' for t in cfg['reduce']['tol']] if 'reduced' in rr else []), log)
     LV = cfg['levels']
     t0 = time.time()
+    try:
+        mb = Path(cfg['input']['netlist']).stat().st_size / 1e6
+    except OSError:
+        mb = 0.0
+    from . import stream as _STM
+    pl, pw = _STM.plan_lines(_STM.plan(cfg))
+    log(f"{pl}  (auto: stream, provenance not stored from {C.STREAM_AUTO_BYTES / 1048576:.0f} MiB)")
+    if pw:
+        log(f'   WARNING: {pw}')
+    from . import netcache as NC
+    nkey = NC.key(cfg, 'block')
+    src = NC.find(cfg, out, nkey, 'netlists' in rr, log)
+    if src is not None:
+        return _reused(cfg, out, SIM, LV, t0, src, nkey, mb, log)
+    NC.unlink_links(out)
     if cfg['reduce'].get('engine', 'memory') == 'stream':
         from . import stream as STM
         ckt, levels, notes, sup = STM.block_netlists(cfg, out, log)
         top, ports = ckt.name, list(ckt.ports)
         return _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, log)
-    ckt = B.read_netlist(cfg)
+    ckt = cfg['_ckt'] if cfg.get('_ckt') is not None else B.read_netlist(cfg)    # internal event: the cut
     top = ckt.name
     clean = lossless.cleanup(ckt) if cfg['reduce']['lossless'] else ckt
     full = ckt.stats()
@@ -257,7 +394,7 @@ def main(cfg: dict, log=print) -> int:
     ports = list(ckt.ports)
 
     # ---- netlists
-    levels: List[dict] = [dict(level='dspf', label='DSPF (full, the reference)', netlist=cfg['input']['netlist'],
+    levels: List[dict] = [dict(level='dspf', label=_dspf_label(cfg), netlist=cfg['input']['netlist'],
                                ckt=ckt, sim=LV['dspf']['sim'])]
     notes: List[str] = []
     for tol in [float(x) for x in cfg['reduce']['tol']]:
@@ -285,15 +422,114 @@ def main(cfg: dict, log=print) -> int:
     return _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, log)
 
 
-def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, log) -> int:
+def _reused(cfg, out, SIM, LV, t0, src, nkey, mb, log) -> int:
+    """the netlists of an earlier build with the same inputs + settings (netcache.py): the DSPF is read (the
+    monitor, the charts and the report need it), nothing is reduced, schematics / state / pin_map are not redone"""
+    from . import netcache as NC
+    obj = NC.use(src, out, nkey)
+    if cfg['reduce'].get('engine', 'memory') == 'stream':
+        from . import stream as STM
+        ckt = STM.StreamCircuit(STM.open_index(cfg))
+    else:
+        ckt = B.read_netlist(cfg)
+    log(f'read {Path(cfg["input"]["netlist"]).name}: {ckt.stats()}  ({time.time() - t0:.1f}s)')
+    log(f'block mode: whole netlist, testbench {Path(cfg["testbench"]).name}')
+    for w in cfg.get('config_warnings') or []:
+        log(f'warning: {w}')
+    log('   netlists reused (same inputs + settings, not built again' +
+        (f'; linked from {src}' if Path(src).resolve() != out.resolve() else '') + '; --rerun netlists builds them)')
+    sup = netblock.supply_nets(ckt, cfg['supplies'] or None)
+    levels: List[dict] = [dict(level='dspf', label=_dspf_label(cfg), netlist=cfg['input']['netlist'],
+                               ckt=ckt, sim=LV['dspf']['sim'])]
+    for L in obj['levels']:
+        L = dict(L, netlist=str(out / L['netlist']))
+        L['sim'] = LV['polygon' if L['level'] == 'polygon' else 'reduced']['sim']
+        if L['level'] == 'polygon' and not (LV['polygon']['netlist'] or LV['polygon']['sim']):
+            continue
+        levels.append(L)
+        log(f"   {L['level']:<9} {L['ckt'].stats() if L.get('ckt') is not None else ''}  (reused)")
+    ex = dict(obj.get('extras') or {})
+    for k in ('schematic', 'prelayout'):
+        if ex.get(k):
+            ex[k] = str(out / ex[k])
+    (out / 'report').mkdir(parents=True, exist_ok=True)
+    (out / 'report' / 'run.json').write_text(json.dumps(dict(mode='block', events=[dict(
+        name='block', stages=ex.get('stages') or [], schematic=ex.get('schematic', ''),
+        prelayout=ex.get('prelayout', ''))]), indent=1, default=str))
+    return _after_netlists(cfg, out, SIM, LV, t0, ckt, ckt.name, sup, list(ckt.ports), levels,
+                           list(obj.get('notes') or []), log, extras=ex)
+
+
+def _pi_level(cfg, ckt, sup, levels, top: str, out: Path, log) -> Optional[dict]:
+    """internal event: the pi level of the cut (reduce/pi.py, as event mode: every net with R one C1-R-C2, from the
+    finest reduced level; the path receiver of each net is its target end). Info only, like event mode."""
+    from .reduce import pi as PI
+    from .adapters import cdl as CDL
+    from .emit import spice
+    reds = [L for L in levels if L.get('tol') is not None and L.get('ckt') is not None]
+    if not reds:
+        log('   pi level: no reduced level to build it from: skipped')
+        return None
+    red0 = min(reds, key=lambda L: L['tol'])
+    inp = cfg['input']
+    cinfo = None
+    if inp.get('cdl_cut'):
+        try:
+            cinfo = CDL.read(inp['cdl_cut'], inp.get('cdl_cut_top') or top)
+        except Exception:
+            cinfo = None
+    ev, sel = stand_ins(ckt, sup)
+    try:
+        pick, pinfo = PI.for_reduced(red0['ckt'], sel, ev, cinfo, set(ckt.nets))
+    except Exception as e:                               # the pi level is information: never stops the run
+        log(f'   pi level: not built ({type(e).__name__}: {e})')
+        return None
+    f = spice.write(pick, out / 'pi' / f'{top}_pi.sp', title=f'{top} pi level (from reduced tol {red0["tol"]:g})')
+    kept = [i for i in pinfo if 'kept' in i]
+    log(f'   pi        {pick.stats()}  ({len(pinfo) - len(kept)} nets as C1-R-C2, from tol {red0["tol"]:g})')
+    return dict(level='pi', label=f'pi (one C-R-C per net, from tol {red0["tol"]:g})', netlist=str(f), ckt=pick,
+                sim=True)
+
+
+def _dspf_label(cfg) -> str:
+    return 'DSPF of the cut (path + loads, the reference)' if cfg.get('internal') else 'DSPF (full, the reference)'
+
+
+def _ideal_level(ckt, out: Path, top: str) -> dict:
+    """internal event: the cut's transistors with every net one node (no R, no C): its CDL level, a drop-in"""
+    from .ir import Node
+    from .path import ideal_wire_with_map
+    iw, rep = ideal_wire_with_map(ckt)
+    iw.nodes = {r: Node(r, n, 'port' if r in iw.ports else 'sub') for n, r in rep.items()}
+    iw.header = list(ckt.header) + ['cdl level of the cut: the same transistors, every net an ideal wire']
+    f = spice.write(iw, out / 'cdl' / f'{top}_cdl.sp', title=f'{top} cut, no parasitics (cdl level)')
+    return dict(level='cdl', label='cdl (cut, no parasitics)', ckt=iw, sim=True, netlist=str(f))
+
+
+def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, log, extras=None) -> int:
     """block run after the netlists are written (both engines): schematics / state, drop-in check, simulations,
-    report"""
+    report. extras given: the netlists were reused (netcache), nothing of them is redone."""
     for n in notes[:10]:
         log(f'   warning: {n}')
     if len(notes) > 10:
         log(f'   warning: {len(notes) - 10} more nets not reduced, see tol*/blocks.json')
-    extras = _extras(cfg, out, ckt, sup, levels, log)
-    if cfg['input'].get('cdl') and LV['cdl']['sim']:
+    if extras is None:
+        extras = _extras(cfg, out, ckt, sup, levels, log)
+        from .emit import pinmap                         # pin_map.csv per reduced level: device pin -> node per level
+        poly = next((L for L in levels if L['level'] == 'polygon'), None)
+        pdev = None if poly is None else (poly['ckt'].devices if poly.get('ckt') is not None else ckt.devices)
+        for L in levels:
+            if L.get('tol') is not None and L.get('ckt') is not None:
+                pinmap.write(Path(L['netlist']).parent / 'pin_map.csv', ckt.devices, L['ckt'].devices, pdev,
+                             ckt.net_of)
+        _cache_netlists(cfg, out, levels, notes, extras, log)
+    if cfg.get('internal') and (LV.get('pi') or {}).get('sim'):   # internal: the simplest level, one C-R-C per net
+        L = _pi_level(cfg, ckt, sup, levels, top, out, log)
+        if L is not None:
+            levels.append(L)
+    if cfg.get('internal') and cfg['input'].get('cdl') and LV['cdl']['sim']:   # the cut, every net an ideal wire
+        levels.append(_ideal_level(ckt, out, top))
+    elif cfg['input'].get('cdl') and LV['cdl']['sim']:
         levels.append(dict(level='cdl', label='cdl (no parasitics)', ckt=None, sim=True,
                            netlist=_cdl_dropin(cfg['input']['cdl'], cfg['input'].get('top') or top, top, ports,
                                                out / 'cdl')))
@@ -317,13 +553,14 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
     ini = cfg.get('init') or {}
     inets = ini.get('nets') or {}
     jobs = {}
+    mon = _monitor_nodes(cfg, ckt, [L for L in levels if L['sim']], top, log)
     for L in levels:
         if not L['sim']:
             continue
         wd = out / L['level'] / 'sim'
         items, miss = [], []
         if inets:
-            if L['level'] == 'cdl':
+            if L['level'] == 'cdl' and not cfg.get('internal'):
                 from .run import _cdl_init
                 items, miss = _cdl_init(cfg['input']['cdl'], cfg['input'].get('top') or top, inets, _Volts)
                 items = [(f'Xcdl.{n}', v) for n, v in items]      # inside the drop-in wrapper
@@ -334,7 +571,8 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
             if miss:
                 log(f"   {L['label']}: {len(miss)} init net(s) not found: {', '.join(miss[:5])}")
         L['init'] = len(items)
-        jobs[L['level']] = (wd, _testbench(SIM, cfg, L['label'], L['netlist'], wd, items))
+        jobs[L['level']] = (wd, _testbench(SIM, cfg, L['label'], L['netlist'], wd, items,
+                                           (mon.get(L['level']) or {}).values()))
     if inets:
         log(f"   init ({ini.get('mode', 'nodeset')}) on {ini['instance']}: {len(inets)} nets")
 
@@ -357,6 +595,8 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
                 res[k] = (dt, m)
     except RuntimeError as e:                            # simulator failed / measure file refused: say it plainly
         raise SystemExit(f'block run stopped: {e}')
+    from .sim import reuse as REU
+    REU.report(SIM, out, log)
     ref = res['dspf'][1]
     if not ref:
         raise SystemExit(f'the testbench wrote no .measure results for the full DSPF ({jobs["dspf"][0]}); '
@@ -367,6 +607,9 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
                          'Check the testbench: the instance pin order (DSPF order: ' + ' '.join(ports[:8]) +
                          (' ...' if len(ports) > 8 else '') + '), the supplies, the stimulus timing and the measure '
                          'lines (see spectre.log and the .mt0 there)')
+    if rfail and cfg.get('internal'):                    # the tool wrote these measures: each one is needed
+        raise SystemExit(f"internal event: measure(s) {', '.join(rfail)} failed on the cut DSPF ({jobs['dspf'][0]}): "
+                         'the cut does not reproduce the edge (see spectre.log); nothing is compared')
     if rfail:
         log(f"   warning: {len(rfail)} measure(s) failed on the full DSPF, not compared on any level: "
             f"{', '.join(rfail[:8])}{' ...' if len(rfail) > 8 else ''} (fix them in the testbench)")
@@ -380,7 +623,7 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
         if L['level'] == 'dspf' or L['level'] not in res:
             continue
         c = _compare(ref, res[L['level']][1], cfg)
-        info = L['level'] in ('cdl',)
+        info = L['level'] in ('cdl', 'pi')               # information: never fails the run
         c['status'] = 'INFO' if info else ('PASS' if not c['bad'] else 'FAIL')
         if c['status'] == 'FAIL' and L['level'].startswith('tol'):
             failed = True
@@ -390,11 +633,29 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
             f"  {c['status']}"
             f"{'  out of tolerance: ' + ', '.join(c['bad'][:6]) if c['bad'] else ''}  sim {res[L['level']][0]:.0f}s")
     _write(out, cfg, levels, res, cmp)
+    if mon:                                              # monitor: the saved nodes, every level vs the full DSPF
+        try:
+            from . import monitor as MON
+            from .sim import psf
+            mw = {}
+            for k, nodes in mon.items():
+                raw = SP.tran_file(jobs[k][0]) if k in jobs else None
+                if raw is None:
+                    continue
+                wf = psf.read_tran(raw, keep=set(nodes.values()))
+                mw[k] = {n: (wf['time'], wf[x]) for n, x in nodes.items() if x in wf and 'time' in wf}
+            MON.write(out, cfg['monitor'], list(mon), {L['level']: ('dspf' if L['level'] == 'dspf' else L['label']) for L in levels},
+                      mon, mw, 'dspf', log)
+        except Exception as e:
+            log(f'   monitor charts skipped ({type(e).__name__}: {e})')
     # ---- waveform charts from the full-DSPF run, as in event mode
     try:
-        extras['waves'] = _waves(out, ckt, sup, jobs['dspf'][0], extras.get('stages') or [], log)
+        mx = float(((cfg.get('emit') or {}).get('waves') or {}).get('max_gb', MAX_WAVE_BYTES / 1e9)) * 1e9
+        extras['waves'] = _waves(out, ckt, sup, jobs['dspf'][0], extras.get('stages') or [], log, max_bytes=mx)
         if extras['waves'].get('waterfall'):
             log(f"   waveform charts: {Path(extras['waves']['waterfall']).parent}")
+        elif extras['waves'].get('note'):
+            notes.append(extras['waves']['note'])
     except Exception as e:
         log(f'   waveform charts skipped ({type(e).__name__}: {e})')
         extras['waves'] = {}
@@ -412,6 +673,33 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
     return code
 
 
+def _cache_netlists(cfg, out, levels, notes, extras, log) -> None:
+    """netcache: the files of this build and the circuits the rest of a run needs, for the next run"""
+    from . import netcache as NC
+    from . import state as ST
+    if not NC.enabled(cfg):
+        return
+    try:
+        files, keep = [], []
+        for L in levels[1:]:
+            if L['level'] == 'cdl':
+                continue
+            d = Path(L['netlist']).parent
+            files += [NC.rel(out, L['netlist'])] + [NC.rel(out, d / f) for f in
+                                                     ('blocks.json', 'pin_map.csv', 'pin_map.sqlite', 'schematic')]
+            if L.get('tol') is not None:
+                files.append(NC.rel(out, ST.path(cfg, 'block', L['tol'])))
+            keep.append({k: (NC.rel(out, v) if k == 'netlist' else v) for k, v in L.items() if k not in ('sim', 'rep')})
+        files.append('schematic_prelayout')
+        ex = dict(extras or {})
+        for k in ('schematic', 'prelayout'):
+            if ex.get(k):
+                ex[k] = NC.rel(out, ex[k])
+        NC.save(out, NC.key(cfg, 'block'), files, dict(levels=keep, notes=list(notes), extras=ex))
+    except Exception as e:                               # never stops the run: the next run builds them again
+        log(f'   warning: netlists not cached for reuse ({type(e).__name__}: {e})')
+
+
 def _extras(cfg: dict, out: Path, ckt, sup, levels: List[dict], log) -> dict:
     """for explain / whatif / the GUI: saved state per tol, gate-level schematics (reduced + pre-layout CDL) and the
     stage table (report/run.json). Never stops the run."""
@@ -420,7 +708,7 @@ def _extras(cfg: dict, out: Path, ckt, sup, levels: List[dict], log) -> dict:
     res = dict(schematic='', prelayout='', stages=[])
     inp = cfg['input']
     try:
-        cinfo = CDL.read(inp['cdl'], inp.get('top') or ckt.name) if inp.get('cdl') else None
+        cinfo = CDL.read(inp['cdl'], inp.get('cdl_top') or inp.get('top') or ckt.name) if inp.get('cdl') else None
     except Exception as e:
         log(f'   warning: CDL not read ({e}): no schematic, no stage list')
         cinfo = None
@@ -446,7 +734,10 @@ def _extras(cfg: dict, out: Path, ckt, sup, levels: List[dict], log) -> dict:
         if sch.get('enable', True):
             try:
                 from .emit import svg_schem
-                title = [f"{cfg['name']}: block, reduced tol {tol:g} (whole netlist, {len(red.devices)} MOSFETs)",
+                title = [f"{cfg['name']}: " + (f"internal event cut, reduced tol {tol:g} (path + loads, {len(red.devices)} "
+                                                   "MOSFETs; boundary nets replayed from your simulation)"
+                                                   if cfg.get('internal') else
+                                                   f"block, reduced tol {tol:g} (whole netlist, {len(red.devices)} MOSFETs)"),
                          f"inputs: {' '.join(ev.sources)}   outputs: {' '.join(ev.outputs)}   "
                          '[sK] = stage K (cells in logic-depth order); RC per net from the reduced netlist']
                 r = svg_schem.draw_reduced(red, sel, ev, cinfo, tog, title, out / L['level'] / 'schematic',
@@ -456,11 +747,12 @@ def _extras(cfg: dict, out: Path, ckt, sup, levels: List[dict], log) -> dict:
                                                             if r.get('warnings') else ''))
             except Exception as e:
                 log(f'   warning: schematic not drawn: {e}')
-            if sch.get('prelayout', True):
+            cdl_d, top_d = ((inp.get('cdl_cut'), inp.get('cdl_cut_top')) if cfg.get('internal')   # internal: the
+                            else (inp['cdl'], inp.get('top') or ckt.name))                     # cut's cells
+            if sch.get('prelayout', True) and cdl_d:
                 try:
                     from .emit import svg_schem
-                    svg_schem.draw_cdl(inp['cdl'], inp.get('top') or ckt.name, out / 'schematic_prelayout',
-                                       level=sch.get('level', 'gate'))
+                    svg_schem.draw_cdl(cdl_d, top_d, out / 'schematic_prelayout', level=sch.get('level', 'gate'))
                     res['prelayout'] = str(out / 'schematic_prelayout' / 'index.html')
                 except Exception as e:
                     log(f'   warning: pre-layout schematic not drawn: {e}')
@@ -474,21 +766,26 @@ def _extras(cfg: dict, out: Path, ckt, sup, levels: List[dict], log) -> dict:
 MAX_WAVE_BYTES = 1_000_000_000      # larger waveform files are not read for the charts
 
 
-def _waves(out: Path, ckt, sup, sim_dir: Path, stages: List[dict], log, max_rows: int = 60) -> dict:
+def _waves(out: Path, ckt, sup, sim_dir: Path, stages: List[dict], log, max_rows: int = 60,
+           max_bytes: float = MAX_WAVE_BYTES) -> dict:
     """the full-DSPF run of your testbench as the event-mode charts: waves/waterfall.svg (one row per net that switches:
     inputs, stage nets, outputs; sorted by the first 50 % crossing after the first input edge) and waves/neighbours.svg
     (coupled nets that move). Reads only what the testbench saved (Spectre default: every node). Never stops the run."""
     from types import SimpleNamespace as NS
     from .emit import waves as W
     from .sim import psf
-    raw = sorted(f for f in (sim_dir / 'raw').glob('*.tran*') if f.is_file()) if (sim_dir / 'raw').is_dir() else []
-    if not raw:
+    raw = SP.tran_file(sim_dir)
+    if raw is None:
         return {}
-    raw = raw[0]
-    if raw.stat().st_size > MAX_WAVE_BYTES:
-        log(f'   waveform charts skipped: {raw.name} is {raw.stat().st_size / 1e9:.1f} GB (every node saved); '
-            'save only the nets you want to see in the testbench (Spectre: save=selected + save lines)')
-        return {}
+    if max_bytes <= 0:
+        return {'note': 'waveform charts off (emit.waves.max_gb: 0)'}
+    if raw.stat().st_size > max_bytes:
+        msg = (f'waveform charts (waterfall, schematic colours) skipped: the full-DSPF waveform file {raw.name} is '
+               f'{raw.stat().st_size / 1e9:.1f} GB, over emit.waves.max_gb {max_bytes / 1e9:g}. Raise emit.waves.max_gb '
+               '(reading a large file takes a while), or make the file smaller: a shorter '
+               '.tran, no max step, or save only the nets you want to see (Spectre: save lines)')
+        log(f'   {msg}')
+        return {'note': msg}
     names = psf.signal_names(raw)
     have = set(names)
     ev, sel = stand_ins(ckt, sup)
@@ -551,6 +848,8 @@ def _waves(out: Path, ckt, sup, sim_dir: Path, stages: List[dict], log, max_rows
     moves = [(' '.join(ps[:3]) + (f' +{len(ps) - 3}' if len(ps) > 3 else ''), x) for x, ps in grp]
     d = out / 'waves'
     d.mkdir(parents=True, exist_ok=True)
+    (d / 'toggling.json').write_text(json.dumps(dict(   # every saved net: how often it crosses 50 % in the whole
+        flips={n: len(xs[n]) for n in sorted(xs) if n not in sup})))             # simulation (0 = still)
     outs = [n for n in picked['chain'] if n in ev.outputs]
     title = (f"block: waterfall from your testbench (full DSPF), first input edge {trig} "
              f"{'rise' if rising else 'fall'} at {tc * 1e9:.3f} ns -> {len(outs)} output{'s' if len(outs) != 1 else ''}"

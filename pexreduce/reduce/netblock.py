@@ -136,12 +136,23 @@ def compact(ckt: Circuit, path_devices: Set[str], toggling: Set[str], tol: float
     return assemble(ckt, acc, cc_keep, ckt.net_of, ckt.total_cap, tol, report, cc_placement, cc_share)
 
 
+class _Sink:
+    """stands in for the provenance dict when provenance is off: every list it hands out drops what is appended"""
+    class _L:
+        def append(self, _x):
+            pass
+
+    def __getitem__(self, _k):
+        return self._L()
+
+
 def assemble(base: Circuit, acc: 'NetAcc', cc_keep, net_of, total_cap, tol: float, report: Optional[list],
-             cc_placement: str, cc_share: float) -> Circuit:
+             cc_placement: str, cc_share: float, provenance: bool = True) -> Circuit:
     """the compact circuit from what reduce_net() built over all nets: base = the circuit (name, ports, nets,
     devices, header, ground; its res / caps / nodes are not used); cc_keep = the coupling caps kept explicit
     (objects with name, n1, n2, value; iterated more than once), net_of(node) -> net, total_cap() -> {net: C}
-    (only for cc_placement auto)."""
+    (only for cc_placement auto). provenance False: no provenance entry in the report (reduce.provenance, stream
+    engine: explain rebuilds it per net)."""
     rename, cmap, new_res, new_cap, new_nodes, prov_c, prov_r = (acc.rename, acc.cmap, acc.new_res, acc.new_cap,
                                                                 acc.new_nodes, acc.prov_c, acc.prov_r)
     # ---- assemble
@@ -151,16 +162,29 @@ def assemble(base: Circuit, acc: 'NetAcc', cc_keep, net_of, total_cap, tol: floa
     # coupling between two toggling nets: ONE cap per net pair, placed at the compact node of each net
     # that carries most of that pair's coupling (physically: where the two nets run side by side).
     pair_val: Dict[Tuple[str, str], float] = defaultdict(float)
-    pair_pos: Dict[Tuple[str, str], Dict[str, Dict[str, float]]] = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+    pos: Dict[tuple, float] = {}           # (net pair, net, compact node) -> C there, first appearance order
     for c in cc_keep:
         na, nb = net_of(c.n1), net_of(c.n2)
         key = tuple(sorted((na, nb)))
         pair_val[key] += c.value
         for n, net_ in ((c.n1, na), (c.n2, nb)):
             for cn, f in cmap.get(n, [(n, 1.0)]):
-                pair_pos[key][net_][cn] += f * c.value
-    prov_cc: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
-    for c in cc_keep:
+                k3 = (key, net_, cn)
+                pos[k3] = pos.get(k3, 0.0) + f * c.value
+    # per (pair, net): the node with the most coupling, the first one on a tie (as max() over the nodes in that order)
+    best: Dict[tuple, list] = {}
+    for (key, net_, cn), v in pos.items():
+        b = best.get((key, net_))
+        if b is None:
+            best[(key, net_)] = [cn, v]
+        elif v > b[1]:
+            b[0], b[1] = cn, v
+    del pos
+
+    def top(key, net_):
+        return best[(key, net_)][0]
+    prov_cc = defaultdict(list) if provenance else _Sink()
+    for c in (cc_keep if provenance else ()):
         key = tuple(sorted((net_of(c.n1), net_of(c.n2))))
         prov_cc[f'Cc_{_safe(key[0])}__{_safe(key[1])}'].append((c.name, c.value))
     if cc_placement in ('distributed', 'auto'):
@@ -170,17 +194,17 @@ def assemble(base: Circuit, acc: 'NetAcc', cc_keep, net_of, total_cap, tol: floa
         spread = {k for k, v in pair_val.items() if cc_placement == 'distributed' or
                   v > cc_share * min(tot.get(k[0], 0.0) or float('inf'), tot.get(k[1], 0.0) or float('inf'))}
         node_pair: Dict[Tuple[str, str], float] = defaultdict(float)
-        prov_cc = defaultdict(list)
+        prov_cc = defaultdict(list) if provenance else _Sink()
         for key in sorted(set(pair_val) - spread):
-            a = max(pair_pos[key][key[0]].items(), key=lambda kv: kv[1])[0]
-            b = max(pair_pos[key][key[1]].items(), key=lambda kv: kv[1])[0]
+            a = top(key, key[0])
+            b = top(key, key[1])
             k2 = tuple(sorted((a, b)))
             node_pair[k2] += pair_val[key]
         for c in cc_keep:
             key = tuple(sorted((net_of(c.n1), net_of(c.n2))))
             if key not in spread:
-                a = max(pair_pos[key][key[0]].items(), key=lambda kv: kv[1])[0]
-                b = max(pair_pos[key][key[1]].items(), key=lambda kv: kv[1])[0]
+                a = top(key, key[0])
+                b = top(key, key[1])
                 k2 = tuple(sorted((a, b)))
                 prov_cc[f'Cc_{_safe(k2[0])}__{_safe(k2[1])}'].append((c.name, c.value))
                 continue
@@ -195,8 +219,8 @@ def assemble(base: Circuit, acc: 'NetAcc', cc_keep, net_of, total_cap, tol: floa
             caps.append(Cap(f'Cc_{_safe(a)}__{_safe(b)}', a, b, v, coupling=True))
     else:
         for key in sorted(pair_val):
-            a = max(pair_pos[key][key[0]].items(), key=lambda kv: kv[1])[0]
-            b = max(pair_pos[key][key[1]].items(), key=lambda kv: kv[1])[0]
+            a = top(key, key[0])
+            b = top(key, key[1])
             caps.append(Cap(f'Cc_{_safe(key[0])}__{_safe(key[1])}', a, b, pair_val[key], coupling=True))
     out.caps = caps
     for d in out.devices:
@@ -208,7 +232,7 @@ def assemble(base: Circuit, acc: 'NetAcc', cc_keep, net_of, total_cap, tol: floa
     for net in out.nets.values():
         net.nodes = by_net.get(net.name, [])
     out.header = base.header + [f'M2 compact RC blocks, tol={tol}']
-    if report is not None:
+    if report is not None and provenance:
         report.append(dict(net='__provenance__', kind='provenance',
                            R=prov_r, C={f'C_{_safe(n)}': v for n, v in prov_c.items()}, Cc=dict(prov_cc)))
     return out

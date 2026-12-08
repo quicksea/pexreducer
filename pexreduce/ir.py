@@ -39,6 +39,15 @@ def _slotted(cls):
     return type(cls)(cls.__name__, cls.__bases__, d)
 
 
+_PARAMS: Dict[tuple, Dict[str, str]] = {}
+
+
+def shared_params(params: Dict[str, str]) -> Dict[str, str]:
+    """one dict object per distinct MOSFET parameter set (a big DSPF has ~100k devices and a handful of sets).
+    Shared: never change a device's params in place, replace the dict (d.params = dict(d.params, K=V))."""
+    return _PARAMS.setdefault(tuple(params.items()), params)
+
+
 @_slotted
 class Res:
     name: str

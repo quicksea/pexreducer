@@ -9,9 +9,12 @@ from typing import Dict, List, Optional
 _ROW = re.compile(r'^"([^"]+)"\s+(\S+)', re.M)
 
 
-def read_tran(path, keep=None) -> Dict[str, List[float]]:
-    """keep: only these signal names (and 'time'); None = all"""
+def read_tran(path, keep=None, compact: bool = False) -> Dict[str, List[float]]:
+    """keep: only these signal names (and 'time'); None = all. compact: array('d') columns (a quarter of the memory;
+    index, slice, len, min / max, zip as a list; not JSON)"""
+    from array import array
     cols: Dict[str, List[float]] = {}
+    new = (lambda: array('d')) if compact else list
     on = False
     with open(path, errors='replace') as f:             # streamed: a full-node file can be GBs
         for ln in f:
@@ -25,7 +28,10 @@ def read_tran(path, keep=None) -> Dict[str, List[float]]:
             if keep is not None and key != 'time' and key not in keep:
                 continue
             try:
-                cols.setdefault(key, []).append(float(m.group(2)))
+                c = cols.get(key)
+                if c is None:
+                    c = cols[key] = new()
+                c.append(float(m.group(2)))
             except ValueError:
                 pass
     return cols
@@ -61,7 +67,9 @@ def cross(t: List[float], v: List[float], th: float, t0: float = 0.0, rising: Op
 
 
 def window(t: List[float], v: List[float], t0: float, t1: float) -> List[float]:
-    return [x for tt, x in zip(t, v) if t0 <= tt <= t1]
+    """the samples with t0 <= t <= t1 (t ascending: found by bisection)"""
+    import bisect
+    return list(v[bisect.bisect_left(t, t0):bisect.bisect_right(t, t1)])
 
 
 def at(t: List[float], v: List[float], tq: float) -> float:

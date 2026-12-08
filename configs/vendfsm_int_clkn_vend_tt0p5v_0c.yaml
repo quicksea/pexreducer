@@ -1,0 +1,18 @@
+# Internal event: from a net INSIDE the block to another, with the full RC of that path only.
+# The block run (vendfsm_block_tt0p5v_0c.yaml) is the source: its full-DSPF simulation gives the waveforms. The tool
+# finds the trigger edge, the stages between trigger and target and their loads, and cuts them out (the boundary nets
+# replayed as PWL from the source). Every level of the cut is compared with the cut's DSPF (reduction error) and with
+# the full DSPF before the cut (total error = cut + reduction). See docs/BLOCK_MODE.md, "Internal events".
+name: vendfsm_int_clkn_vend_tt0p5v_0c
+mode: internal
+source: {config: vendfsm_block_tt0p5v_0c.yaml}      # the block run (level: dspf, its full-DSPF simulation)
+trigger: {net: XFV/CLKN, edge: fall, nth: 1}         # the VEND flip-flop's internal clock (a DSPF net name)
+targets: [VEND]                                      # the block output it drives
+window: 1n                                           # observed for 1 ns after the trigger edge
+aggressors: {replay: true}                           # removed nets that switch keep their coupling (replayed)
+reduce: {tol: 0.3}
+levels:
+  polygon: {netlist: true, sim: true}
+  cdl:     {sim: true}
+verify: {target: 0.05}
+output_dir: ../runs/{name}

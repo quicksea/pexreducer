@@ -43,6 +43,9 @@ class NetState:
 
 
 def ideal_wire_with_map(ckt: Circuit) -> Tuple[Circuit, Dict[str, str]]:
+    if getattr(ckt, '_ix', None) is not None:            # reduce.engine stream: one pass over the DSPF
+        from . import stream
+        return stream.ideal_wire(ckt._ix)
     uf = _UF()
     keep = _priority(ckt)
     for r in ckt.res:
@@ -220,6 +223,22 @@ def classify(ckt: Circuit, event: Event, states: Dict[str, NetState]) -> Selecti
 
 
 # ------------------------------------------------------------------ cut
+def keep_nets(ckt: Circuit, sel: Selection, event: Event) -> Set[str]:
+    """the nets cut() keeps: every non-tied net on a kept device's terminal, the trigger net, the outputs"""
+    kept = sel.path_devices | sel.load_devices
+    out: Set[str] = set()
+    for d in ckt.devices:
+        if d.name not in kept:
+            continue
+        for node in d.terms.values():
+            n = _net(ckt, node)
+            if n not in sel.tie and n in ckt.nets:
+                out.add(n)
+    out.add(ckt.net_of(event.trigger_pin) or event.trigger_pin)
+    out.update(sel.outputs)
+    return out
+
+
 def cut(ckt: Circuit, sel: Selection, event: Event) -> Circuit:
     kept = sel.path_devices | sel.load_devices
     out = copy.deepcopy(ckt)

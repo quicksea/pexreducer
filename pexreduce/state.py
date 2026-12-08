@@ -3,7 +3,8 @@
 """Saved run state for explain / whatif: the parsed DSPF, path selection, reduced and polygon circuits with their
 provenance, so a call loads it (~1 s) instead of re-running discovery + reduction (~20 s on WLDEC6).
 
-Key = DSPF / CDL (size + mtime), the resolved config, the event, the tolerance and the source of the modules that
+Key = DSPF / CDL (size + mtime), the settings that shape the netlists (netcache.settings: not name, output_dir,
+monitor, verify, simulator), this event's entry, the tolerance and the source of the modules that
 build the state (reduce/, path, adapters/, init, ...). Any change -> the key differs -> rebuilt and re-saved.
 File: <output_dir>/<event>/state/tol<T>.pkl  (written by `run`, or by the first explain / whatif call).
 """
@@ -15,7 +16,7 @@ import pickle
 from pathlib import Path
 
 _SRC = ['ir.py', 'path.py', 'init.py', 'config.py', 'event.py', 'transform.py', 'pdk.py', 'stream.py', 'reduce',
-        'adapters', 'sim']
+        'adapters', 'sim', 'block.py', 'run.py', 'internal.py', 'backends.py']
 
 
 def _src_hash() -> str:
@@ -31,11 +32,16 @@ def _src_hash() -> str:
 
 def key(cfg: dict, event_name: str, tol) -> str:
     h = hashlib.sha1()
+    from . import filehash                           # by content: a rewrite in the same second is seen
     for f in (cfg['input']['netlist'], cfg['input'].get('cdl')):
         if f and os.path.exists(f):
-            st = os.stat(f)
-            h.update(f'{os.path.abspath(f)}:{st.st_size}:{st.st_mtime_ns}'.encode())
-    h.update(json.dumps(cfg, sort_keys=True, default=str).encode())
+            h.update(filehash.of(f).encode())
+    from .netcache import settings, _content         # not the run-only keys: a reused run's state is valid too
+    h.update(json.dumps(_content(settings(cfg)), sort_keys=True, default=str).encode())   # files named: by content
+    ev = next((e for e in cfg.get('events') or [] if str(e.get('name')) == str(event_name)), None)
+    h.update(json.dumps(_content(ev), sort_keys=True, default=str).encode())    # its includes / loads by content
+    sim = {k: v for k, v in (cfg.get('simulator') or {}).items() if k not in ('jobs', 'reuse', 'reuse_from', 'path')}
+    h.update(json.dumps(_content(sim), sort_keys=True, default=str).encode())
     h.update(f'{event_name}:{float(tol)}'.encode())
     h.update(_src_hash().encode())
     return h.hexdigest()

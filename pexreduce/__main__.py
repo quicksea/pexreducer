@@ -29,6 +29,11 @@ def main(argv=None) -> int:
                    'dspf,pathcut,polygon,reduced,pi,cdl or none (comparing needs dspf)')
     r.add_argument('--netlists', help='levels to write, overriding the YAML: comma list of pathcut,polygon,pi '
                    '(dspf, reduced and cdl are always there; a simulated level is always written)')
+    r.add_argument('--rerun', help='build / simulate again what would be reused (same inputs, here or in another run): '
+                   'comma list of netlists (build the netlists again, netcache.py) and levels to simulate again '
+                   '(dspf,pathcut,polygon,reduced,pi,cdl; sim/reuse.py), or all')
+    r.add_argument('--reuse-from', nargs='*', metavar='DIR', help='also search these folders (and the yaml reuse_from:) '
+                   'for netlists / simulations to reuse (default: this project only); with no DIR: the yaml folders')
     d = sub.add_parser('draw-cdl', help='gate-level drawing of a pre-layout CDL (SVG/HTML)')
     d.add_argument('cdl')
     d.add_argument('--top', required=True, help='top subckt name')
@@ -93,6 +98,17 @@ def main(argv=None) -> int:
               f'output {i["output_dir"]}')
         for w in r['warnings']:
             print(f'  warning: {w}')
+        try:                                             # what this machine will do with it (engine, processes, memory)
+            from . import config as _C, stream as _STM
+            _cfg, _ = _C.load(f)
+            if _cfg.get('mode') == 'internal':
+                _cfg = _C.load(_P(_cfg['source']['config']))[0]
+            pl, pw = _STM.plan_lines(_STM.plan(_cfg))
+            print(f'  plan: {pl}')
+            if pw:
+                print(f'  warning: {pw}')
+        except Exception:
+            pass
         missing = [w for w in r['warnings'] if w.startswith(('input.netlist not found', 'simulator.includes'))]
         if missing:
             print(f'{a.config}: NOT RUNNABLE: {missing[0]}')
@@ -160,6 +176,20 @@ def main(argv=None) -> int:
             lv.setdefault(k, {})[field] = k in names
     if lv:
         over['levels'] = lv
+    if a.rerun:
+        names = [x.strip().lower() for x in a.rerun.split(',') if x.strip()]
+        names = list(LEVELS) + ['netlists', 'source'] if 'all' in names else names
+        bad = [x for x in names if x not in LEVELS + ('netlists', 'source')]
+        if bad:
+            sys.exit(f"--rerun: unknown name(s) {', '.join(bad)}; allowed: netlists, {', '.join(LEVELS)}, source "
+                     f"(internal event: your block testbench), all")
+        over['rerun'] = names
+    if a.reuse_from is not None:
+        bad = [d for d in a.reuse_from if not Path(d).is_dir()]
+        if bad:
+            sys.exit(f"--reuse-from: not a folder: {', '.join(bad)}")
+        over['reuse_external'] = True
+        over['reuse_from_cli'] = list(a.reuse_from)
     return R.main(a.config, over)
 
 

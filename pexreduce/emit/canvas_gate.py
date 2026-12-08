@@ -177,7 +177,35 @@ def collect(red, sel, event, cdl, toggling) -> Tuple[Dict[str, Cell], Dict[str, 
                    and cells[n.split(':', 1)[1]].role == 'path']
         b.r_path = max([height(n) for n in path_rx] or [max([height(n) for n in nodes] or [0.0])])
         blocks[up(net)] = b
+    _inner_ports(red, cells, blocks, kept_nets, warns)
     return cells, blocks, warns
+
+
+def _inner_ports(red, cells, blocks, kept_nets, warns) -> None:
+    """a port that drives a node inside one cell (internal event: the trigger replayed at e.g. XFV/CLKN, the cell's
+    CLK side cut away) has no pin on the symbol: draw it into the cell's cut-away input pin, with a note"""
+    from .readable import _inst
+    used = {n for c in cells.values() for n in list(c.ins.values()) + list(c.outs.values()) + list(c.tied.values())}
+    for p in red.ports:
+        P = p.upper()
+        N = (red.net_of(p) or p).upper()                 # a renamed port: the net keeps its DSPF name (XFV/CLKN)
+        if P in used or N in used:
+            continue
+        own = {_inst(d.name) for d in red.devices if any((red.net_of(t) or '').upper() == N for t in d.terms.values())}
+        c = cells.get(next(iter(own))) if len(own) == 1 else None
+        if c is None:
+            continue
+        gone = sorted(pin for pin, n in c.ins.items() if n not in kept_nets)
+        if not gone:
+            continue
+        node = next((t for d in red.devices if _inst(d.name) == c.name for t in d.terms.values()
+                     if (red.net_of(t) or '').upper() == N and '/' in t), '')
+        inner = node.split('/', 1)[1].split(':')[0] if node else N
+        c.ins[gone[0]] = P
+        if N in blocks and P not in blocks:
+            blocks[P] = blocks[N]
+        warns.append(f'{p} drives the node {inner} inside {c.name} (the {gone[0]} side of the cell is cut away); '
+                     f'drawn on pin {gone[0]}')
 
 
 def levels(cells: Dict[str, Cell], sources) -> None:

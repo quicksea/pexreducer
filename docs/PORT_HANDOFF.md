@@ -92,7 +92,7 @@ No LLM can port a format it has not seen. Before writing code, collect:
 | 2 | `python3 -m pexreduce selftest --adapter FILE.dspf --format glory-dspf [--profile P]` | `0 fail`; WARN only for missing coordinates if the DSPF has none | the FAIL line names what is missing (layer, device pin net, node) |
 | 3 | `python3 -m pexreduce selftest --sim nanospice --sim-path EXE --models models/7nm_TT.pm` | delay within 2 %, slew within 5 % of the Spectre reference (13.33 ps / 18.40 ps) | deck, launcher or waveform reader; read the simulator log in the printed folder |
 | 4 | `./demo_new_case.sh` (with the run config's backend / format set to yours) | all PASS | the step that fails names the command; run it alone |
-| 5 | `./quickdemo.sh` | `32 of 32 checks passed` (Spectre) | see below for a new simulator |
+| 5 | `./quickdemo.sh` | `37 of 37 checks passed` (Spectre) | see below for a new simulator |
 
 **A new simulator and step 5:** `quickdemo_expected.yaml` was recorded with Spectre. First run the demo with the new
 backend and compare every level's error with the Spectre values: each should agree within about 1 percentage point
