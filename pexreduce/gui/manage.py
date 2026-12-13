@@ -91,22 +91,28 @@ def _to_trash(root: Path, paths: List[Path], label: str) -> dict:
 
 
 # ------------------------------------------------------------------ the things that can be removed
+def _results_dir(root: Path, cfg_rel: str) -> Path:
+    """the config's output folder, only when it is a folder INSIDE the project's runs/ (never runs/ itself, never a
+    folder elsewhere: a config whose output_dir points at the project, configs/ or another place is refused)"""
+    out = project._out_dir(root, cfg_rel).resolve()
+    runs = (root / 'runs').resolve()
+    if runs not in out.parents:
+        raise ValueError(f'results of {cfg_rel} are in {out}, not in a folder under runs/: remove them by hand')
+    return out
+
+
 def delete_config(root: Path, cfg_rel: str, with_results: bool) -> dict:
     p = _inside(root, cfg_rel)
     if is_protected(root, cfg_rel):
         raise ValueError(f'{cfg_rel} is an example the demo needs (protected)')
     items = [p]
     if with_results:
-        try:
-            items.append(project._out_dir(root, cfg_rel))
-        except Exception:
-            pass
+        items.append(_results_dir(root, cfg_rel))        # refused (nothing moved) when output_dir is not under runs/
     return _to_trash(root, items, f'config_{p.stem}')
 
 
 def delete_results(root: Path, cfg_rel: str) -> dict:
-    out = project._out_dir(root, cfg_rel)
-    _inside(root, str(out.resolve().relative_to(root.resolve())))
+    out = _results_dir(root, cfg_rel)
     return _to_trash(root, [out], f'results_{out.name}')
 
 
@@ -156,7 +162,7 @@ def _private_dirs(page: Path, run_dir: Path) -> List[Path]:
 def remove_calls(root: Path, cfg_rel: str, pages: Optional[List[str]] = None, kind: Optional[str] = None) -> dict:
     """explain / what-if results of one run: the given pages (file names), or all of one kind ('explain', 'whatif')"""
     from .. import report
-    run_dir = project._out_dir(root, cfg_rel)
+    run_dir = project._run_dir(root, cfg_rel)
     d = run_dir / 'report' / 'explain'
     hist = d / 'history.json'
     if not hist.exists():

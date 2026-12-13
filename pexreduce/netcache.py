@@ -67,6 +67,28 @@ def _content(x):
     return x
 
 
+def sim_inputs(cfg: dict) -> dict:
+    """the simulator settings that shape an event's netlists (its discovery simulation), with every file they read
+    by content: the includes and the files those include (.include / .lib, nested), as the simulation key does"""
+    sim = {k: v for k, v in (cfg.get('simulator') or {}).items() if k not in ('jobs', 'reuse', 'reuse_from', 'path')}
+    out = _content(sim)
+    nested = {}
+    try:
+        from .sim import spectre as SP
+        from . import filehash
+        for inc in sim.get('includes') or []:
+            p = Path(str(inc))
+            if p.is_file() and p.stat().st_size <= getattr(SP, '_REUSE_BIG', 1 << 20):
+                for q in SP.include_tree(p.read_text(errors='replace'), p.parent):
+                    if q.is_file():
+                        nested[str(q)] = filehash.of(q)
+    except Exception:                                    # a reader problem: the top-level files still count
+        pass
+    if nested:
+        out = dict(out, _nested=dict(sorted(nested.items())))
+    return out
+
+
 # keys that only change how results are shown (charts, GUI colours): never in the netlist key, so changing one never
 # rebuilds the netlists. A new key of that kind goes here.
 VIEW_ONLY = {('emit', 'waves'), ('emit', 'schematic', 'flips')}
@@ -99,8 +121,7 @@ def key(cfg: dict, scope: str, event: Optional[dict] = None) -> str:
     h.update(json.dumps(_content(settings(cfg)), sort_keys=True, default=str).encode())
     if scope == 'event':
         h.update(json.dumps(cfg.get('_raw'), sort_keys=True, default=str).encode())
-        sim = {k: v for k, v in (cfg.get('simulator') or {}).items() if k not in ('jobs', 'reuse', 'reuse_from', 'path')}
-        h.update(json.dumps(_content(sim), sort_keys=True, default=str).encode())
+        h.update(json.dumps(sim_inputs(cfg), sort_keys=True, default=str).encode())   # nested .lib files too
     h.update(json.dumps(event, sort_keys=True, default=str).encode())
     h.update(f'{scope}:{VERSION}:{_src()}'.encode())
     return h.hexdigest()
@@ -168,7 +189,7 @@ def find(cfg: dict, d: Path, k: str, rerun: bool, log=print) -> Optional[Path]:
         return d
     from .sim import reuse as REU
     for fresh in (False, True):                          # the cached index may be stale: once more, scanned again
-        src = _scan(REU.scope(cfg), fresh).get(k)
+        src = _scan(REU.scope(cfg, sims=False), fresh).get(k)
         if src and Path(src).resolve() != d.resolve() and _ok(Path(src), k):
             return Path(src)
     return None

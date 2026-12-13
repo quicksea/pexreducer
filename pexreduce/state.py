@@ -40,8 +40,8 @@ def key(cfg: dict, event_name: str, tol) -> str:
     h.update(json.dumps(_content(settings(cfg)), sort_keys=True, default=str).encode())   # files named: by content
     ev = next((e for e in cfg.get('events') or [] if str(e.get('name')) == str(event_name)), None)
     h.update(json.dumps(_content(ev), sort_keys=True, default=str).encode())    # its includes / loads by content
-    sim = {k: v for k, v in (cfg.get('simulator') or {}).items() if k not in ('jobs', 'reuse', 'reuse_from', 'path')}
-    h.update(json.dumps(_content(sim), sort_keys=True, default=str).encode())
+    from .netcache import sim_inputs
+    h.update(json.dumps(sim_inputs(cfg), sort_keys=True, default=str).encode())   # nested .lib / .include by content
     h.update(f'{event_name}:{float(tol)}'.encode())
     h.update(_src_hash().encode())
     return h.hexdigest()

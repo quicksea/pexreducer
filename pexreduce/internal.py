@@ -193,13 +193,16 @@ def first_edge(t, v, lo: float, hi: float, t0: float, t_end: float) -> Optional[
     mid = (lo + hi) / 2
     xs = sorted([(x, True) for x in crossings(t, v, mid, True)] + [(x, False) for x in crossings(t, v, mid, False)])
     xs = [(x, r) for x, r in xs if t0 <= x <= t_end]
-    if not xs:
-        return None
-    x1, r = xs[0]
-    if _first(crossings(t, v, lo + (0.9 if r else 0.1) * (hi - lo), r), x1, t_end) is None:
-        return None
-    back = next((x for x, rr in xs[1:] if rr != r), None)
-    return ('rise' if r else 'fall'), x1, back
+    k0 = max(0, next((i for i, tq in enumerate(t) if tq >= t0), len(t)) - 1)
+    away = v[k0] < mid                                   # the edge leaves the level the target starts from
+    for i, (x1, r) in enumerate(xs):                     # the first crossing that goes on to 90 % (10 %) before it
+        if r != away:
+            continue
+        back = next((x for x, rr in xs[i + 1:] if rr != r), None)        # crosses mid-supply back: a glitch past
+        far = _first(crossings(t, v, lo + (0.9 if r else 0.1) * (hi - lo), r), x1, back if back is not None else t_end)
+        if far is not None:                                              # 50 % that turns before 90 % is skipped
+            return ('rise' if r else 'fall'), x1, back
+    return None
 
 
 def _upto(t, v, t_end) -> Tuple[List[float], List[float]]:
@@ -642,6 +645,9 @@ def block_sim(SIM, bdir: Path, deck: Path, need: Set[str], what: str, log):
         if old:
             log(f"   {what}: {', '.join(old[:3])} changed after the block run simulated it: not reused")
             return None
+    if hasattr(SIM, '_linked_ok') and not SIM._linked_ok(bdir):   # its results are links into another run that
+        log(f'   {what}: the block run linked its results from another run, which simulated again since: not reused')
+        return None                                     # simulated again since (other PVT / inputs behind the links)
     wf = psf.read_tran(raw[0], keep=set(need), compact=True)
     stop = _tran_stop(text)
     if stop is not None and wf.get('time') and wf['time'][-1] < stop * (1 - 1e-6):
@@ -886,7 +892,7 @@ def main(cfg: dict, log=print) -> int:
     if own:
         scfg['simulator'] = dict(scfg['simulator'], **{k: cfg['simulator'][k] for k in own if k in cfg['simulator']})
     SIM = B.use(scfg)
-    SIM.REUSE = True
+    SIM.REUSE = bool((cfg.get('discovery') or {}).get('reuse', True))   # discovery.reuse false: simulate everything
     from .sim import reuse as REU                         # the source simulation: reused like any other (by content)
     REU.setup(SIM, cfg, [out / 'source' / 'sim'] if 'source' in (cfg.get('rerun') or []) else [], log)
     log(f"internal event {cfg['name']}: source {Path(src['config']).name}" +
@@ -960,7 +966,7 @@ def main(cfg: dict, log=print) -> int:
     name = block._testbench(SIM, scfg, 'source ' + src['level'], lvl_nl, wd, items, sorted(set(save.values())),
                             keep_all=False)              # one node per net is all the source run needs
     T = time.time()
-    got = None if 'source' in (cfg.get('rerun') or []) else \
+    got = None if ('source' in (cfg.get('rerun') or []) or not SIM.REUSE) else \
         block_sim(SIM, bsim, wd / name, set(save.values()), 'source simulation', log)
     if got is not None:                                   # the block run's simulation of the full netlist
         wd = bsim
@@ -1010,18 +1016,27 @@ def main(cfg: dict, log=print) -> int:
     tnotes = []                                           # how each target is measured, when it is not a plain edge
     for n in targets:
         st = states.get(n)
-        if st is None or st.kind != 'glitch' or n not in W:
+        if st is None or not st.toggles or n not in W:
             continue
         fe = first_edge(t, W[n], lo, hi, guard(t, W[n], lo + span / 2, t_trig), t_end)
         sn = _safe(n).lower()
         if fe is None:
-            tnotes.append(f'target {n} makes no full edge in the window (it moves {st.swing:.3g} V and comes back): its '
-                          f'peak is measured (pk_{sn}), not a delay')
+            if st.kind == 'glitch':
+                tnotes.append(f'target {n} makes no full edge in the window (it moves {st.swing:.3g} V and comes '
+                              f'back): its peak is measured (pk_{sn}), not a delay')
             continue
+        plain = st.kind == fe[0] and fe[2] is None       # an ordinary edge: nothing to note unless a glitch is skipped
         states[n] = NetState(fe[0], st.pre, st.post, st.swing)
-        tnotes.append(f'target {n} {fe[0]}s (50 % at {fe[1] * 1e9:.4g} ns) and crosses back at '
-                      f'{fe[2] * 1e9:.4g} ns, inside the window: its {fe[0]} is measured (d_{sn}, s_{sn})'
-                      if fe[2] is not None else f'target {n}: its {fe[0]} is measured (d_{sn}, s_{sn})')
+        t0g = guard(t, W[n], lo + span / 2, t_trig)
+        skipped = [x for x in crossings(t, W[n], lo + span / 2, None) if t0g <= x < fe[1]]
+        if skipped:                                      # a glitch past 50 % before the edge: every measure of this
+            states[n].t_from = (skipped[-1] + fe[1]) / 2  # target starts after it (cut testbench and references)
+            tnotes.append(f'target {n}: a glitch crosses mid-supply before its edge (at {skipped[0] * 1e9:.4g} ns): '
+                          'skipped, the measures start after it')
+        if not plain:
+            tnotes.append(f'target {n} {fe[0]}s (50 % at {fe[1] * 1e9:.4g} ns) and crosses back at '
+                          f'{fe[2] * 1e9:.4g} ns, inside the window: its {fe[0]} is measured (d_{sn}, s_{sn})'
+                          if fe[2] is not None else f'target {n}: its {fe[0]} is measured (d_{sn}, s_{sn})')
     for n in targets:
         if not states.get(n) or not states[n].toggles:
             log(f'   WARNING: target {n} does not toggle in the window')
@@ -1131,7 +1146,7 @@ def main(cfg: dict, log=print) -> int:
         if n not in W:
             raise SystemExit(f'target {n}: its waveform is not in the source simulation')
         vt = W[n]
-        tb_ = guard(t, vt, mid, t_trig)
+        tb_ = max(guard(t, vt, mid, t_trig), getattr(states.get(n), 't_from', 0.0))   # after a skipped glitch
         s = _safe(n).lower()
         if k in ('rise', 'fall'):
             r = 'rise' if k == 'rise' else 'fall'
@@ -1185,6 +1200,8 @@ def main(cfg: dict, log=print) -> int:
     bcfg['input'] = dict(scfg['input'], netlist=str(cut_nl), top=cname,       # the source CDL: cells for the drawings
                          cdl_top=scfg['input'].get('top') or top)
     bcfg['reduce'] = dict(copy.deepcopy(cfg['reduce']), engine='memory', provenance=True)
+    bcfg['discovery'] = dict(bcfg.get('discovery') or {},          # this yaml's discovery.reuse, not the source's
+                             reuse=bool((cfg.get('discovery') or {}).get('reuse', True)))
     bcfg['levels'] = copy.deepcopy(cfg['levels'])
     if not scfg['input'].get('cdl'):
         bcfg['levels']['cdl'] = {'netlist': False, 'sim': False}
@@ -1290,7 +1307,10 @@ def _ref_measures(cfg, scfg, SIM, wd: Path, nl: str, names: dict, items, reuse_d
     from . import block
     from .sim import psf
     name = block._testbench(SIM, scfg, label, nl, wd, items, sorted(names.values()), keep_all=False)
-    got = None if 'source' in (cfg.get('rerun') or []) else \
+    rerun = 'source' in (cfg.get('rerun') or [])
+    if rerun:                                            # --rerun source: the references of the source too (the cut's
+        SIM.RERUN.add(Path(wd).resolve())                # block run reset RERUN to its own folders since)
+    got = None if (rerun or not SIM.REUSE) else \
         block_sim(SIM, reuse_dir, wd / name, set(names.values()), what, log)
     if got is not None:
         wf = got[1]
@@ -1331,7 +1351,7 @@ def _ref_measures(cfg, scfg, SIM, wd: Path, nl: str, names: dict, items, reuse_d
         vt = wf.get(names[n])
         if vt is None:
             continue
-        tb_ = guard(t, vt, mid, t_trig)
+        tb_ = max(guard(t, vt, mid, t_trig), getattr(states.get(n), 't_from', 0.0))   # after a skipped glitch
         ts = None
         if k in ('rise', 'fall'):
             x1 = _first(crossings(t, vt, mid, k == 'rise'), tb_, t_end)
@@ -1395,7 +1415,7 @@ def full_dspf(cfg, scfg, SIM, out: Path, ckt, dp, inst, outer_up, trig, targets,
     ini = scfg.get('init') or {}
     items = []
     if ini.get('nets'):
-        m = block._net_nodes(ckt, ini['nets']) if not hasattr(ckt, 'focus') else {}
+        m = block._net_nodes(ckt, ini['nets'])          # stream (no nodes in memory): device terminal nodes
         items = [(m[n], v) for n, v in ini['nets'].items() if n in m]
     return _ref_measures(cfg, scfg, SIM, out / 'source' / 'full' / 'sim', scfg['input']['netlist'], names, items,
                          Path(scfg['output_dir']) / 'dspf' / 'sim', 'full DSPF', 'dspf (full, reference)',

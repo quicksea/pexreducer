@@ -48,7 +48,10 @@ def build_cmd(kind: str, args: dict, root: Path) -> List[str]:
             if bad:
                 raise ValueError(f'reuse_from: not a folder: {", ".join(bad)}')
             argv += ['--reuse-from', *res]
-        ev = [str(e) for e in (args.get('events') or []) if str(e).strip()]
+        ev = [str(e).strip() for e in (args.get('events') or []) if str(e).strip()]
+        bad = [e for e in ev if not re.match(r'^[A-Za-z0-9_][A-Za-z0-9_.:/\[\]-]*$', e)]
+        if bad:                                          # an event name, never an option (--reuse-from ...)
+            raise ValueError(f'events: names only (letters, digits, _ . : / [ ] -; not starting with -): {bad[0]!r}')
         if ev:
             argv += ['--events', *ev]
         return argv
@@ -60,7 +63,7 @@ def build_cmd(kind: str, args: dict, root: Path) -> List[str]:
             raise ValueError(f'mode: polygon, reduced or pi, not {mode!r}')
         if args.get('net'):                          # an input net (or any net by name)
             net = str(args['net'])
-            if not re.match(r'^[A-Za-z0-9_./<>\[\]:@#$-]+$', net):
+            if not re.match(r'^[A-Za-z0-9_./<>\[\]:@#$][A-Za-z0-9_./<>\[\]:@#$-]*$', net):   # never an option
                 raise ValueError(f'net name {net!r}: letters, digits and _ . / < > [ ] : @ # $ - only')
             return ['explain', cfg, '--net', net] + (['--mode', mode] if mode != 'reduced' else [])
         stage = int(args.get('stage'))

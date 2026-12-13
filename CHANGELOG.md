@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.1 (2026-12-13)
+
+Fixes from an outside review (Gemini) of 0.4.0, each checked in the code first (one report was not a defect).
+
+**Wrong results (fixed).**
+- Internal events: a block run whose simulation was linked from another run that simulated again since (another
+  PVT) is no longer used as the source.
+- What-if `full: true` in block / internal mode simulates the full DSPF with the run's `init.nets` (it had none).
+- Stream engine (DSPF from 200 MiB) with `init.nets`: the nodeset / ic reach the DSPF level (they were dropped) and
+  the polygon level no longer crashes; the waterfall and schematic colours have every net (were ports only).
+- Internal targets: a glitch past 50 % before the real edge is skipped (the measures start after it); a renamed
+  target port (net X/Q, port XQ) is an output, not an input; `discovery.reuse: false` and `--rerun source` hold for
+  the source and the full references too.
+- Event mode: a nested .lib / .include under `simulator.includes` is part of the netlist and state keys.
+
+**Safety.** The GUI never moves a results folder outside runs/ (an `output_dir` pointing at the project or
+configs/ is refused). The SVG sanitizer keeps only the drawing elements the tool writes (any letter case) and drops
+event handlers, srcdoc and scheme links. Event names and net names from the GUI cannot become command-line options;
+`/api/locate` takes no path from the request.
+
+**Also.** `--netlists` alone keeps the simulations and `--sim` no longer turns the pi level on (internal);
+`--rerun pi`; summary.md lists the run's notes (a skipped waterfall); failed what-if reasons understand SPICE units
+(250m) and continuation lines; event mode + stream: explain / what-if use the event's own polygon level;
+`simulator.reuse: false` no longer turns off netlist reuse; `reduce.provenance` and per-event `boundary_stages`
+are validated; GUI: `.yml` names, multi-event internal configs, pi / cdl in "found", old null metrics, the empty
+trash message, and a progress bar that never goes back.
+
 ## 0.4.0 (2026-12-08)
 
 **Internal events (`mode: internal`).** From a net inside a block to one or more others (`trigger.net`,

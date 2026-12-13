@@ -4,18 +4,25 @@
 // Everything shown comes from the server API, which reads what the CLI wrote; jobs run the CLI itself.
 'use strict';
 const $ = (s) => document.querySelector(s);
-// an SVG drawing from a run folder, as markup safe to put into the page: no script / foreignObject, no on* attributes,
-// no javascript: links (a net name in a DSPF is text the page must never run)
+// an SVG from a run folder, made safe to put into the page: parsed as XML, then only the drawing elements the tool
+// writes are kept (an allowlist, names compared lower-case: <FOREIGNOBJECT> or <Script> cannot slip through), every
+// on* / srcdoc / style-url attribute is dropped, and a link may only be a relative path or #anchor (no scheme)
+const SVG_OK = new Set(['svg', 'g', 'path', 'polyline', 'polygon', 'line', 'rect', 'circle', 'ellipse', 'text', 'tspan',
+  'title', 'desc', 'defs', 'marker', 'lineargradient', 'radialgradient', 'stop', 'clippath', 'a']);
 function safeSvg(text) {
   const doc = new DOMParser().parseFromString(text.slice(text.indexOf('<svg')), 'image/svg+xml');
   const root = doc.documentElement;
-  if (!root || root.nodeName.toLowerCase() !== 'svg') return '';
-  root.querySelectorAll('script, foreignObject, iframe, object, embed, animate, set, animateTransform, animateMotion, use')
-    .forEach((n) => n.remove());                       // animate / set could put javascript: into an href
+  if (!root || root.localName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) return '';
+  for (const el of [...root.querySelectorAll('*')]) {
+    if (!SVG_OK.has(el.localName.toLowerCase())) el.remove();
+  }
   for (const el of [root, ...root.querySelectorAll('*')]) {
     for (const a of [...el.attributes]) {
-      const v = a.value.replace(/\s+/g, '').toLowerCase();
-      if (/^on/i.test(a.name) || ((a.name === 'href' || a.name.endsWith(':href')) && v.startsWith('javascript:'))) el.removeAttribute(a.name);
+      const n = a.localName.toLowerCase(), v = a.value.replace(/\s+/g, '').toLowerCase();
+      const link = n === 'href' || n === 'src' || n === 'action' || n === 'formaction';
+      if (n.startsWith('on') || n === 'srcdoc' || (link && /^[a-z][a-z0-9+.-]*:/.test(v)) || (n === 'style' && v.includes('url('))) {
+        el.removeAttributeNode(a);
+      }
     }
   }
   return new XMLSerializer().serializeToString(root);
@@ -1161,8 +1168,12 @@ function snapshot(x) {
   const m = x.metrics || {};
   const blk = x.event === 'block';                    // block: every .measure of your testbench, SI units
   const rows = Object.entries(m).filter(([k]) => blk || /delay|slew/.test(k)).map(([k, v]) => {
-    const [b, w] = v, pc = b ? 100 * (w - b) / Math.abs(b) : 0;
-    const f = (z) => (blk ? fmtv(z) : (+z).toFixed(2));
+    const [b, w] = v;
+    const f = (z) => (z == null ? 'failed' : blk ? fmtv(z) : (+z).toFixed(2));
+    if (b == null || w == null) {                     // an old history row with a null (event-mode NaN): failed
+      return `<tr><td>${esc(k)}</td><td class="n">${f(b)}</td><td class="n">${f(w)}</td><td class="n err">failed</td></tr>`;
+    }
+    const pc = b ? 100 * (w - b) / Math.abs(b) : 0;
     return `<tr><td>${esc(k)}</td><td class="n">${f(b)}</td><td class="n">${f(w)}</td>
       <td class="n" style="color:${pc > 0.05 ? 'var(--red)' : pc < -0.05 ? 'var(--good)' : 'inherit'}">${pc >= 0 ? '+' : ''}${pc.toFixed(2)} %</td></tr>`;
   }).join('') + Object.entries(x.failed || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n">${v[0] == null ? 'failed' : fmtv(v[0])}</td>
@@ -1196,7 +1207,8 @@ function casesSnapshot(x) {
 async function removeThings(body) {
   try {
     const r = await api('/api/delete', body);
-    flash(r.moved ? `moved ${r.moved} item(s) to ${r.trash}` : 'nothing to remove');
+    flash(body.what === 'trash' ? `trash emptied (${r.items || 0} item(s), ${r.mb || 0} MB)`
+      : r.moved ? `moved ${r.moved} item(s) to ${r.trash}` : 'nothing to remove');
     loadTrash();
     return r;
   } catch (e) { alert(e.message); return null; }
@@ -1562,6 +1574,8 @@ function progress(j, busy) {
     if (pct >= 0.1) left = el * (1 - pct) / pct;
     how = 'from the log (no earlier run of this command in this browser)';
   }
+  S.progMax = S.progMax && S.progMax.id === j.id ? S.progMax : { id: j.id, v: 0 };
+  pct = S.progMax.v = Math.max(S.progMax.v, pct);      // never backwards (a milestone below the time estimate)
   box.classList.remove('hidden');
   box.querySelector('.pfill').style.width = `${Math.round(100 * Math.max(0.02, pct))}%`;
   box.querySelector('.ptext').textContent = j.state === 'queued' ? 'queued'

@@ -271,7 +271,8 @@ def prune(cfg: dict) -> dict:
             out[k] = {k2: v for k2, v in out[k].items() if k2 in sub}
     if mode == 'block':
         if isinstance(out.get('levels'), dict):
-            out['levels'] = {k: v for k, v in out['levels'].items() if k not in ('pathcut', 'pi')}
+            drop = ('pathcut',) if cfg.get('internal') else ('pathcut', 'pi')   # an internal cut has a pi level
+            out['levels'] = {k: v for k, v in out['levels'].items() if k not in drop}
         em = out.get('emit')
         if isinstance(em, dict):
             out['emit'] = {k: v for k, v in em.items() if k in ('schematic', 'waves')}
@@ -321,6 +322,9 @@ def load(path, overrides: Dict = None) -> Tuple[dict, List[Event]]:
     eng = cfg['reduce'].get('engine', 'auto')
     if eng not in ('auto', 'memory', 'stream'):
         raise ValueError(f"reduce.engine must be auto, memory or stream, got {eng!r}")
+    pv = cfg['reduce'].get('provenance', 'auto')
+    if pv not in ('auto', True, False):                  # a quoted "false" is a string (and would count as true)
+        raise ValueError(f"reduce.provenance must be auto, true or false (no quotes), got {pv!r}")
     cfg['reduce']['engine'], cfg['reduce']['provenance'] = eng, prov = resolve_engine(cfg)
     sch = cfg['emit'].get('schematic')
     if isinstance(sch, dict):
@@ -517,14 +521,19 @@ def _internal(cfg: dict, raw: dict, rel, lv_over=None) -> dict:
     for e in cfg['events']:
         if 'aggressors' in e:
             e['aggressors'] = _aggressors(e['aggressors'])
+        if 'boundary_stages' in e:
+            bs = e['boundary_stages']
+            if isinstance(bs, bool) or not isinstance(bs, int) or bs < 0:
+                raise ValueError(f"events: {e.get('name')}: boundary_stages: 0, 1, 2, ... driver stages, got {bs!r}")
         if 'monitor' in e:                               # as the top-level monitor: a name, a list or {nodes: [...]}
             e['monitor'] = MON.parse(e['monitor'])[1]    # (the cut's instance is the tool's own XDUT)
     cfg['levels']['pathcut'] = {'netlist': False, 'sim': False}   # the cut is the path: no path cut of it
-    if 'pi' not in (raw.get('levels') or {}) and 'pi' not in (lv_over or {}):   # pi: only when selected (info)
-        cfg['levels']['pi'] = {'netlist': False, 'sim': False}
-    elif cfg['levels']['pi'].get('netlist') or cfg['levels']['pi'].get('sim'):
-        cfg['levels']['pi'] = {'netlist': True, 'sim': True}
-    nosim = bool(lv_over) and not any((v or {}).get('sim') for v in lv_over.values())   # --sim none / --no-verify
+    raw_lv = raw.get('levels') or {}
+    raw_pi, ov_pi = raw_lv.get('pi') or {}, (lv_over or {}).get('pi') or {}
+    pi_on = bool(ov_pi['sim']) if 'sim' in ov_pi else bool(raw_pi.get('sim') or raw_pi.get('netlist'))
+    cfg['levels']['pi'] = {'netlist': pi_on, 'sim': pi_on}   # pi: only when the yaml or --sim asks for it (info)
+    ov_sim = [v['sim'] for v in (lv_over or {}).values() if 'sim' in (v or {})]       # --sim given (none: all off)
+    nosim = (bool(ov_sim) and not any(ov_sim)) or (raw_lv.get('dspf') or {}).get('sim') is False   # netlists only
     cfg['levels']['dspf'] = {'netlist': True, 'sim': not nosim}    # the cut DSPF: the reference of every level
     if nosim:
         for k in cfg['levels']:

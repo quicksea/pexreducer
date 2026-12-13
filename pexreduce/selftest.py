@@ -362,7 +362,15 @@ def _internal_checks(check) -> None:
           [(c.n1, c.n2, c.coupling) for c in cc.caps] == [('Y', 'AGG_Z', True)] and 'AGG_Z' in cc.ports and
           ag['replayed'] == 1e-15 and ag['grounded'] == 0 and [c.coupling for c in cc2.caps] == [False])
     ev, _ = __import__('pexreduce.block', fromlist=['x']).stand_ins(cc, ['VDD', 'VSS'])
-    check('block: a port on no transistor (an aggressor) is no logic input', 'AGG_Z' not in ev.sources)
+    from .ir import Circuit as _Ck, Node as _Nd, Device as _Dv
+    rc = _Ck(name='T', ports=['VDD', 'VSS', 'A', 'XQ'])
+    for nm, net, kd in (('VDD', 'VDD', 'port'), ('VSS', 'VSS', 'port'), ('A', 'A', 'port'), ('XQ', 'X/Q', 'port'),
+                        ('M1:d', 'X/Q', 'devterm'), ('M1:g', 'A', 'devterm')):
+        rc.nodes[nm] = _Nd(nm, net, kd)
+    rc.devices = [_Dv('M1', 'M', {'d': 'M1:d', 'g': 'M1:g', 's': 'VSS', 'b': 'VSS'}, 'nmos')]
+    ev2, _ = __import__('pexreduce.block', fromlist=['x']).stand_ins(rc, ['VDD', 'VSS'])
+    check('block: a port on no transistor (an aggressor) is no logic input; a renamed cut port (XQ, net X/Q) '
+          'driven inside is an output', 'AGG_Z' not in ev.sources and ev2.outputs == ['XQ'] and ev2.sources == ['A'])
     tc = [i * 4e-12 for i in range(20)]                  # a 0->1 ramp 20..60 ps, sampled every 4 ps
     vc = [min(1.0, max(0.0, (x - 20e-12) / 40e-12)) for x in tc]
     tf = [i * 0.5e-12 for i in range(160)]
@@ -373,10 +381,14 @@ def _internal_checks(check) -> None:
     pulse, edge = ramp(100e-12, 250e-12), ramp(100e-12, 1.0)
     bump = [0.4 * max(0.0, 1 - abs(x - 150e-12) / 50e-12) for x in tp]      # 0.4 V, never past mid-supply
     fp, fe_, fg = (I.first_edge(tp, v, 0.0, 1.0, 0.0, 399e-12) for v in (pulse, edge, bump))
+    spike = [0.7 * max(0.0, 1 - abs(x - 60e-12) / 20e-12) for x in tp]         # past 50 %, back before 90 %
+    late = [max(a, b) for a, b in zip(spike, ramp(200e-12, 1.0))]               # then the real edge at 200 ps
+    fl = I.first_edge(tp, late, 0.0, 1.0, 0.0, 399e-12)
     check('internal: a target pulse (up and down again in the window) is measured on its first edge; a bump '
           'that never crosses mid-supply stays a glitch',
           fp is not None and fp[0] == 'rise' and abs(fp[1] - 120e-12) < 1e-15 and abs(fp[2] - 270e-12) < 1e-15
-          and fe_ is not None and fe_[0] == 'rise' and fe_[2] is None and fg is None)
+          and fe_ is not None and fe_[0] == 'rise' and fe_[2] is None and fg is None
+          and fl is not None and fl[0] == 'rise' and abs(fl[1] - 220e-12) < 1e-15)
     check('internal: the source sampling of an edge (few points: a noise-floor note)',
           ec is not None and ec[1] < 10 and abs(ec[2] - 4e-12) < 1e-15 and ef is not None and ef[1] >= 10 and
           I.edge_sampling(tc, [0.5] * 20, 0.0, 1.0, 0.0, 1e-9) is None)
@@ -417,8 +429,37 @@ def _internal_checks(check) -> None:
             argv = _JB.build_cmd('run', {'config': 'i2.yaml', 'rerun': ['source', 'reduced']}, td)
         except ValueError:
             argv = []
+        try:
+            _JB.build_cmd('run', {'config': 'i2.yaml', 'events': ['e1', '--reuse-from', '/tmp']}, td)
+            inj = True
+        except ValueError:
+            inj = False
+        from .gui import lookup as _LK
+        lk = _LK.locate(td, 'i0.yaml', '../../etc', '0.3', 'reduced', 'net', 'X')
+        check('GUI: an event name that looks like an option is refused; /api/locate takes no path from the request',
+              not inj and 'error' in lk and 'no such event' in lk['error'])
         check('internal: a per-event monitor is parsed like the top-level one; the GUI rerun box takes source',
               [e.get('monitor') for e in c2['events']] == [['CK'], ['N1', 'N2']] and 'source,reduced' in argv)
+        lvo = lambda f, on: {k: {f: k in on} for k in C.LEVELS}
+        cn, _ = C.load(td / 'i0.yaml', {'levels': lvo('netlist', ('polygon',))})
+        cs, _ = C.load(td / 'i0.yaml', {'levels': lvo('sim', ('dspf', 'reduced'))})
+        cx, _ = C.load(td / 'i0.yaml', {'levels': lvo('sim', ())})
+        check('internal + command line: --netlists alone keeps the simulations; --sim dspf,reduced leaves pi off; '
+              '--sim none simulates nothing',
+              cn['levels']['dspf']['sim'] and cn['levels']['reduced']['sim'] and not cs['levels']['pi']['sim']
+              and cs['levels']['reduced']['sim'] and not cx['levels']['dspf']['sim'])
+        bad_cfgs = []
+        for txt in ('reduce: {provenance: "false"}\n',
+                    'events:\n  - {name: e1, trigger: {net: A}, targets: [Y], boundary_stages: bad}\n'):
+            (td / 'bx2.yaml').write_text(base.replace('trigger: {net: A}\ntargets: [Y]\n', '') if 'events' in txt
+                                         else base)
+            (td / 'bx2.yaml').write_text((td / 'bx2.yaml').read_text() + txt)
+            try:
+                C.load(td / 'bx2.yaml')
+            except ValueError:
+                bad_cfgs.append(txt[:12])
+        check('config: provenance as a quoted string and a bad per-event boundary_stages are refused',
+              len(bad_cfgs) == 2)
         check('internal: pi and aggressor replay off unless asked; asked: on',
               not c0['levels']['pi']['sim'] and not c0['aggressors']['replay'] and c1['levels']['pi']['sim'] and
               c1['aggressors']['replay'] and abs(c1['aggressors']['min_cc'] - 1e-17) < 1e-30 and
@@ -460,6 +501,22 @@ def _internal_checks(check) -> None:
     check('monitor: names are case-insensitive (v(xdut.net1) finds NET1; mxa/mm0:d finds MXA/MM0)',
           _MON.anchor('net1', devs, nof, []) == ('pin', 'MXA/MM0', 'd') and
           _MON.anchor('mxa/mm0:d', devs, nof, []) == ('pin', 'MXA/MM0', 'd'))
+    from .sim import psf as _PSF, spectre as _SPX
+    with _tf.TemporaryDirectory() as tdf:
+        tdf = Path(tdf)
+        (tdf / 'tb.sp').write_text('.measure tran d_out trig v(IN) val=250m rise=1\n+ targ v(OUT) val=250m rise=1\n')
+        old_tf, old_rt = _SPX.tran_file, _PSF.read_tran
+        _SPX.tran_file = lambda d: tdf / 'tb.sp'
+        _PSF.read_tran = lambda f, keep=None, compact=False: {'time': [0.0, 1e-9], 'OUT': [0.0, 0.1]}
+        _WI._SIMDIRS.clear()
+        _WI._SIMDIRS.update(base=tdf, whatif=tdf, _tb=str(tdf / 'tb.sp'))
+        try:
+            why = _WI._fail_reason('d_out', 'whatif')
+        finally:
+            _SPX.tran_file, _PSF.read_tran = old_tf, old_rt
+            _WI._SIMDIRS.clear()
+    check('what-if: a failed measure is explained with SPICE units and continuation lines (val=250m = 0.25 V)',
+          'OUT never crosses 0.25 V' in why)
     from .gui import manage as _MG                       # the What-if tab's "remove all" change files
     with _tf.TemporaryDirectory() as tdm:
         tdm = Path(tdm)
@@ -473,6 +530,16 @@ def _internal_checks(check) -> None:
         except ValueError:
             refused = True
         r = _MG.delete_changes(tdm, ['configs/whatif/gui/a.yaml', 'configs/whatif/gui/b.yaml'])
+        (tdm / 'runs').mkdir()
+        (tdm / 'configs' / 'bad.yaml').write_text('name: bad\nmode: block\ntestbench: tb.sp\noutput_dir: ..\n')
+        (tdm / 'configs' / 'tb.sp').write_text('.include "{NETLIST}"\n.measure tran d trig v(a) val=1 rise=1 targ v(b) val=1 rise=1\n')
+        try:
+            _MG.delete_results(tdm, 'configs/bad.yaml')
+            guarded = False
+        except ValueError:
+            guarded = True
+        check('GUI: removing results never moves a folder outside runs/ (output_dir: .. refused)',
+              guarded and (tdm / 'configs' / 'bad.yaml').exists())
         check('GUI: "remove all" change files go to one trash entry; a run config is refused',
               refused and r.get('moved') == 2 and not list((tdm / 'configs' / 'whatif' / 'gui').glob('*.yaml'))
               and (tdm / 'configs' / 'run.yaml').exists())
@@ -548,6 +615,11 @@ def _reuse_checks(check) -> None:
         (d / 'tb.sp').write_text(f'.include "{tmp / "wrap.inc"}"\n.tran 1p 1n\n.end\n')
         k1, s1 = SP.reuse_key(d, 'tb.sp'), SP._key(d, 'tb.sp')
         (tmp / 'corner_tt.lib').write_text('.param vt=0.35\n')
+        evcfg = {'simulator': {'includes': [str(tmp / 'wrap.inc')]}}
+        n1 = NC.sim_inputs(evcfg)
+        (tmp / 'corner_tt.lib').write_text('.param vt=0.40\n')
+        check('netcache: a nested .lib under simulator.includes changes the event netlist / state key',
+              NC.sim_inputs(evcfg) != n1)
         check('reuse: a .lib corner file included by an include changes the simulation keys',
               SP.reuse_key(d, 'tb.sp') != k1 and SP._key(d, 'tb.sp') != s1)
         src, dst = tmp / 'srcsim', tmp / 'dstsim'

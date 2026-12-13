@@ -99,8 +99,8 @@ class Context:
 
     @property
     def pg(self):
-        if self.stream:
-            return self.ckt.polygon()
+        if self.stream and self.__dict__.get('_pg_mem') is None:   # block stream: built for the loaded nets; an
+            return self.ckt.polygon()                                # event keeps its path-cut polygon (state)
         return self.__dict__.get('_pg_mem')
 
     @pg.setter

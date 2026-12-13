@@ -443,6 +443,19 @@ def _out_dir(root: Path, cfg_rel: str) -> Path:
     return Path(cfg['output_dir'])
 
 
+def _run_dir(root: Path, cfg_rel: str) -> Path:
+    """the folder whose report / stages / history the GUI shows: the run folder; an internal config with several
+    events: its first event's folder (each event is a run of its own, <output_dir>/<event>)"""
+    from .. import config as C
+    cfg, _ = C.load(str(root / cfg_rel))
+    out = Path(cfg['output_dir'])
+    evs = cfg.get('events') or []
+    if cfg.get('mode') == 'internal' and len(evs) > 1:
+        from ..internal import _safe
+        return out / _safe(evs[0]['name'])
+    return out
+
+
 
 def _gate_only(csv_path: Path) -> List[str]:
     """top-level nets whose every MOSFET pin is a gate: the inputs of the block (pin_map.csv)"""
@@ -485,7 +498,7 @@ _STAGE = _re.compile(r'^stage (\d+): ([^:]+):(.+?)->(\S+)\s+\((\d+) reduced')
 def stages(root: Path, cfg_rel: str) -> dict:
     """path stages of the first event: from report/run.json (R / Cg / Cc per stage) or `explain --list`"""
     import json
-    out = _out_dir(root, cfg_rel)
+    out = _run_dir(root, cfg_rel)
     rj = out / 'report' / 'run.json'
     if rj.exists():
         ev = (json.loads(rj.read_text()).get('events') or [{}])[0]
@@ -537,7 +550,7 @@ def _schematic(root: Path, out: Path, event: str, cfg_rel: str = ''):
 def history(root: Path, cfg_rel: str) -> List[dict]:
     """explain / what-if calls of this config's run, newest first (report/explain/history.json)"""
     import json
-    h = _out_dir(root, cfg_rel) / 'report' / 'explain' / 'history.json'
+    h = _run_dir(root, cfg_rel) / 'report' / 'explain' / 'history.json'
     if not h.exists():
         return []
     out = []
@@ -596,7 +609,7 @@ def save_change(root: Path, name: str, text: str) -> dict:
     """pasted change-file YAML -> configs/whatif/gui/<time>_<name>.yaml (never overwrites; logged)"""
     import yaml
     try:
-        stem = _fname(name)[:-5]
+        stem = Path(_fname(name)).stem                   # my_case.yml -> my_case (not my_cas)
     except ValueError as e:
         return dict(ok=False, error=str(e))
     try:                                         # one or several cases (separated by a line ---)
@@ -935,7 +948,8 @@ def reuse_status(root: Path, cfg_rel: str, external: bool = False, dirs=()) -> d
     if cfg.get('mode') == 'internal':                    # the cut is made at run time: its netlists are not known yet
         from ..internal import _safe as _isafe
         units = [(e['name'], out if len(cfg['events']) == 1 else out / _isafe(e['name']), None) for e in cfg['events']]
-        sims = lambda d: dict(dspf=[d / 'dspf' / 'sim'], polygon=[d / 'polygon' / 'sim'],
+        sims = lambda d: dict(dspf=[d / 'dspf' / 'sim'], polygon=[d / 'polygon' / 'sim'], pi=[d / 'pi' / 'sim'],
+                              cdl=[d / 'cdl' / 'sim'],
                               reduced=[d / f'tol{float(t):g}' / 'sim' for t in cfg['reduce']['tol']])
     elif cfg.get('mode') == 'block':
         units = [('block', out, NC.key(cfg, 'block'))]

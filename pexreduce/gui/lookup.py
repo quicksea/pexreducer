@@ -334,6 +334,12 @@ def locate(root: Path, cfg_rel: str, ev: str, tol: str, view: str, kind: str, na
     from .project import rel
     cfg, _ = C.load(str(root / cfg_rel))
     out = Path(cfg['output_dir'])
+    ok_ev = {c['event'] for c in choices(out)}
+    ok_tol = {c['tol'] for c in choices(out)}
+    if (ev or '') not in ok_ev | {''} or (view == 'reduced' and str(tol) not in ok_tol):
+        return dict(error=f'no such event / tol in this run: {ev!r} / {tol!r}')   # never a path from the request
+    if view not in ('reduced', 'cdl'):
+        return dict(error=f'view: reduced or cdl, not {view!r}')
     d = out / ev if ev else out
     sdir = d / f'tol{tol}' / 'schematic' if view == 'reduced' else d / 'schematic_prelayout'
     if not (sdir / 'top.svg').exists():

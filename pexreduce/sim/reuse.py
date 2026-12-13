@@ -37,11 +37,12 @@ def scan(dirs: Iterable, SIM=None) -> Dict[str, str]:
     return out
 
 
-def scope(cfg: dict) -> List[str]:
+def scope(cfg: dict, sims: bool = True) -> List[str]:
     """the project's runs/ folder; other folders (reuse_from, --reuse-from) only when the run asks for them
-    (reuse_external: the GUI checkbox "also search other folders", default off)"""
+    (reuse_external: the GUI checkbox "also search other folders", default off). sims: for simulations, so
+    simulator.reuse false searches nothing; netlists (sims=False) follow reduce.reuse only"""
     sim = cfg.get('simulator') or {}
-    if sim.get('reuse', True) is False:
+    if sims and sim.get('reuse', True) is False:
         return []
     out = [str(Path(cfg['output_dir']).parent)]
     if cfg.get('reuse_external'):

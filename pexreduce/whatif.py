@@ -632,15 +632,20 @@ def _fail_reason(name: str, tag: str = 'whatif') -> str:
         text = Path(tb).read_text(errors='replace')
     except OSError:
         return ''
+    text = re.sub(r'\n[ \t]*\+', ' ', text)                 # SPICE continuation lines: one statement per line
     m = re.search(r'(?im)^\s*\.meas(?:ure)?\s+tran\s+' + re.escape(name) + r'\b(.*)$', text)
     if not m:
         return ''
     body = m.group(1)
-    tg = re.search(r'(?i)\btarg\s+v\(\s*([^)\s]+)\s*\)\s*val\s*=\s*([-+0-9.eE]+)', body) or \
-        re.search(r'(?i)\btrig\s+v\(\s*([^)\s]+)\s*\)\s*val\s*=\s*([-+0-9.eE]+)', body)
+    tg = re.search(r'(?i)\btarg\s+v\(\s*([^)\s]+)\s*\)\s*val\s*=\s*([^\s]+)', body) or \
+        re.search(r'(?i)\btrig\s+v\(\s*([^)\s]+)\s*\)\s*val\s*=\s*([^\s]+)', body)
     if not tg:
         return ''
-    node, val = tg.group(1), float(tg.group(2))
+    from .ir import spice_value
+    try:
+        node, val = tg.group(1), spice_value(tg.group(2).strip("'"))   # 250m, 0.35, '0.35'
+    except (ValueError, TypeError):
+        return ''
     def wave(dd):
         raw = SP.tran_file(dd) if dd is not None else None
         if raw is None:
@@ -906,7 +911,11 @@ def main(args) -> int:
                 fnl = full_with_devices(ctx, dev_new, fwd / 'full_whatif.dspf', ins, spec['base_dir'])
                 from . import init as INIT
                 ini = []
-                if ctx.ev.init:
+                if getattr(ctx, 'block', False):         # block / internal: init.nets (volts) as in the run
+                    from .block import _net_nodes
+                    bn = (ctx.cfg.get('init') or {}).get('nets') or {}
+                    ini = _init_nodes(ctx, _net_nodes(ctx.ckt, list(bn)))
+                elif ctx.ev.init:
                     nets_i, _ = INIT.resolve(ctx.ckt, ctx.ev.init, ctx.ev.supplies)
                     ini = [(INIT.dspf_node(ctx.ckt, n), ctx.ev.level(v)) for n, v in nets_i.items()]
                 fr = _simulate(ctx, [('base', ctx.dspf_path, ini), ('whatif', fnl, ini)], fwd)
@@ -1019,7 +1028,7 @@ def _multi(args, cases) -> int:
     if report.REC is not None:
         report.REC.extra.update(group_id=group, cases=cases_out)
         if keys:
-            report.REC.headline = f'{keys[0]}: ' + ', '.join(f"{c['label']} {pct(c, keys[0]) or 'failed'}"
+            report.REC.headline = f'{keys[0]}: ' + ', '.join(f"{c['label']} {pct(c, keys[0]) or ('failed' if c['rc'] else '—')}"
                                                               for c in cases_out)
     return 0 if all(c['rc'] == 0 for c in cases_out) else 1
 
@@ -1181,7 +1190,7 @@ class _Level:
                 for n, nd in ck.nodes.items():
                     nodes_by_net.setdefault(nd.net, n)
                 title = f'{ctx.ev.name} {self.mode} level, {tag}'
-                if self.mode == 'polygon' and getattr(ctx, 'stream', False):
+                if self.mode == 'polygon' and getattr(ctx, 'stream', False) and getattr(ctx, 'block', False):
                     # stream: the run's polygon netlist, changed line by line (the level is not in memory)
                     from . import stream as STM
                     base_nl = Path(ctx.cfg['output_dir']) / 'polygon' / f'{ctx.ckt.name}_polygon.sp'
@@ -1251,7 +1260,7 @@ def _block_waves(ctx, lv, units, wd: Path) -> dict:
     from html import escape
     from .emit import waves as W
     from .sim import psf, spectre
-    level = 'polygon' if lv.mode == 'polygon' else f'tol{ctx.tol}'
+    level = {'polygon': 'polygon', 'pi': f'pi_tol{ctx.tol}'}.get(lv.mode, f'tol{ctx.tol}')   # as _base_ is named
     dirs = [wd.parent / f'_base_{level}' / 'sim', wd / 'whatif']
     raws = []
     for d in dirs:

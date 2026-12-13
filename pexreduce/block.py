@@ -52,9 +52,10 @@ class BlockEvent:
             for v in d.terms.values():
                 touched.add(str(ckt.net_of(v) or v).upper())
         # a port on no transistor (an internal event's aggressor port: coupling only) is no logic input
-        sig = [p for p in ckt.ports if p.upper() not in sup and str(ckt.net_of(p) or p).upper() in touched]
-        self.outputs = [p for p in sig if p.upper() in driven]
-        self.sources = [p for p in sig if p.upper() not in driven]
+        net = lambda p: str(ckt.net_of(p) or p).upper()  # a renamed cut port (XFV_Q) is its net (XFV/Q)
+        sig = [p for p in ckt.ports if p.upper() not in sup and net(p) in touched]
+        self.outputs = [p for p in sig if net(p) in driven]
+        self.sources = [p for p in sig if net(p) not in driven]
         self.name = 'block'
         self.subckt = ckt.name
         self.trigger_pin = self.sources[0] if self.sources else ''
@@ -81,9 +82,25 @@ def reduce_level(cfg: dict, clean, tol: float, supplies, report=None):
 
 
 def _net_nodes(ckt, nets) -> Dict[str, str]:
-    """net -> one node of that net in this netlist (the node named like the net if there is one)"""
+    """net -> one node of that net in this netlist (the node named like the net if there is one). A circuit with no
+    nodes in memory (stream engine: the DSPF index): a device terminal node of the net (the DSPF *|I node; the
+    polygon level keeps those names), a port by its name"""
     want = {n.upper(): n for n in nets}
     out: Dict[str, str] = {}
+    if ckt is None:
+        return out
+    if not ckt.nodes:
+        for p in ckt.ports:
+            k = want.get(str(ckt.net_of(p) or p).upper())
+            if k is not None:
+                out[k] = p
+        for d in ckt.devices:
+            for t in ('d', 's', 'g', 'b'):
+                nd = d.terms.get(t)
+                k = want.get(str(ckt.net_of(nd) or nd).upper()) if nd else None
+                if k is not None and k not in out:
+                    out[k] = nd
+        return out
     for n, nd in ckt.nodes.items():
         net = nd.net if nd.net is not None else n
         k = want.get(str(net).upper())
@@ -358,7 +375,7 @@ def main(cfg: dict, log=print) -> int:
     SIM.REUSE = bool(cfg['discovery']['reuse'])
     from .sim import reuse as REU
     rr = set(cfg.get('rerun') or [])
-    REU.setup(SIM, cfg, [out / k / 'sim' for k in ('dspf', 'polygon', 'cdl') if k in rr] +
+    REU.setup(SIM, cfg, [out / k / 'sim' for k in ('dspf', 'polygon', 'pi', 'cdl') if k in rr] +
               ([out / f'tol{float(t):g}' / 'sim' for t in cfg['reduce']['tol']] if 'reduced' in rr else []), log)
     LV = cfg['levels']
     t0 = time.time()
@@ -543,7 +560,7 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
     # ---- simulate
     if not LV['dspf']['sim']:
         log('no simulation (levels.dspf.sim is off): netlists only')
-        _write(out, cfg, levels, None, {})
+        _write(out, cfg, levels, None, {}, notes)
         _report(out, cfg, levels, None, {}, {}, notes, time.time() - t0, 0, extras)
         return 0
     pw = pin_order_warning(Path(cfg['testbench']).read_text(errors='replace'), top, ports)
@@ -565,7 +582,7 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
                 items, miss = _cdl_init(cfg['input']['cdl'], cfg['input'].get('top') or top, inets, _Volts)
                 items = [(f'Xcdl.{n}', v) for n, v in items]      # inside the drop-in wrapper
             else:
-                m = _net_nodes(L['ckt'], inets)
+                m = _net_nodes(L['ckt'] if L.get('ckt') is not None else ckt, inets)   # stream polygon: DSPF names
                 items = [(m[n], v) for n, v in inets.items() if n in m]
                 miss = [n for n in inets if n not in m]
             if miss:
@@ -632,7 +649,6 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
         log(f"   {L['label']:20} " + (f"worst {c['worst']:7.3f} %" if nf < len(c['err']) else 'all measures failed') +
             f"  {c['status']}"
             f"{'  out of tolerance: ' + ', '.join(c['bad'][:6]) if c['bad'] else ''}  sim {res[L['level']][0]:.0f}s")
-    _write(out, cfg, levels, res, cmp)
     if mon:                                              # monitor: the saved nodes, every level vs the full DSPF
         try:
             from . import monitor as MON
@@ -666,6 +682,7 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
         rj.write_text(json.dumps(j, indent=1, default=str))
     except Exception:
         pass
+    _write(out, cfg, levels, res, cmp, notes)            # after the charts: their notes (a skipped waterfall) too
     code = int(cfg['verify']['fail_exit_code']) if failed else 0
     rp = _report(out, cfg, levels, res, cmp, jobs, notes, time.time() - t0, code, extras)
     log(f'report:  {rp}')
@@ -790,7 +807,17 @@ def _waves(out: Path, ckt, sup, sim_dir: Path, stages: List[dict], log, max_rows
     have = set(names)
     ev, sel = stand_ins(ckt, sup)
     devs = sel.path_devices
-    node = {n: W._save_node(ckt, n, devs) for n in ckt.nets}
+    if ckt.nodes:
+        node = {n: W._save_node(ckt, n, devs) for n in ckt.nets}
+    else:                                                # stream engine: no nodes in memory; a drain / source pin
+        node = {}                                        # of the net (else any pin), as _save_node picks it
+        for d in sorted(ckt.devices, key=lambda d: d.name):
+            for t in ('d', 's', 'g', 'b'):
+                nd = d.terms.get(t)
+                n = ckt.net_of(nd) if nd else None
+                if n and (n not in node or (t in ('d', 's') and node[n][1] not in ('d', 's'))):
+                    node[n] = (nd, t)
+        node = {n: v[0] for n, v in node.items()}
     node.update({p: p for p in ckt.ports})
     pre = None                                           # the instance path of the block in the testbench (XDUT.)
     for n, nd in node.items():
@@ -890,7 +917,7 @@ def spice_r(cfg) -> float:
     return spice_value(str(cfg['reduce'].get('r_floor', 0) or 0))
 
 
-def _write(out: Path, cfg: dict, levels: List[dict], res, cmp) -> None:
+def _write(out: Path, cfg: dict, levels: List[dict], res, cmp, notes=()) -> None:
     ref = (res or {}).get('dspf', (0, {}))[1]
     names = sorted(ref) if cfg['verify']['measures'] == 'all' else cfg['verify']['measures']
     rows = []
@@ -944,6 +971,8 @@ def _write(out: Path, cfg: dict, levels: List[dict], res, cmp) -> None:
     lines += ['', 'The DSPF row shows the measured values; the other rows the error vs the DSPF in % ("err%"), or '
               'for measures with an absolute tolerance (verify.abs) the difference in their unit ("diff").', '',
               'Netlists (drop-in: same subckt name and port order):'] + [f'- {L["label"]}: `{L["netlist"]}`' for L in levels]
+    if notes:                                            # warnings and skipped charts, as the run log says them
+        lines += ['', '## Notes', ''] + [f'- {n}' for n in notes]
     (out / 'summary.md').write_text('\n'.join(lines) + '\n')
     (out / 'report.json').write_text(json.dumps(dict(
         mode='block', measures=names, reference=ref, target=float(cfg['verify']['target']), abs=cfg['verify']['abs'],

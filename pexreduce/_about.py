@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Alex Liu
 """Who made pexreduce, and which version: the one place these are written (CLI, GUI, reports, netlists read it)."""
 __title__ = 'pexreduce'
-__version__ = '0.4.0'
+__version__ = '0.4.1'
 __author__ = 'Alex Liu'
 __copyright__ = 'Copyright (c) 2026 Alex Liu'
 __license__ = 'BSD-3-Clause'
