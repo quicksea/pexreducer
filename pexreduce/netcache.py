@@ -78,8 +78,8 @@ def sim_inputs(cfg: dict) -> dict:
         from . import filehash
         for inc in sim.get('includes') or []:
             p = Path(str(inc))
-            if p.is_file() and p.stat().st_size <= getattr(SP, '_REUSE_BIG', 1 << 20):
-                for q in SP.include_tree(p.read_text(errors='replace'), p.parent):
+            if p.is_file():                              # a large wrapper too: its include lines, read line by line
+                for q in SP.include_tree(SP.include_text(p), p.parent):
                     if q.is_file():
                         nested[str(q)] = filehash.of(q)
     except Exception:                                    # a reader problem: the top-level files still count

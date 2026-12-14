@@ -18,6 +18,40 @@ from ..ir import Cap, Circuit, Device, Net, Node, Res, shared_params, spice_valu
 _PAREN = re.compile(r'\((.*)\)')
 _ATTR = re.compile(r'\$(\w+)=(\S+)')
 _LAYER12 = re.compile(r'layer(\d)=(\d+)')
+_PIS = re.compile(r'\*\|([PIS])\s*\(')        # *|P ( / *|I ( / *|S (  -- not *|POWER_NET, *|INSTANCE_SECTION ..
+
+
+def pis(line: str):
+    """'P' / 'I' / 'S' for a *|P / *|I / *|S node line, else None (other *| directives)"""
+    m = _PIS.match(line)
+    return m.group(1) if m else None
+
+
+_MOS_CMT = re.compile(r'(?:^|\s)\$')
+
+
+def mos_cut(seg: str) -> str:
+    """one physical line of a MOSFET statement without its inline comment ('// ..' anywhere, ' $..' after a
+    blank): a comment ends at its line, a '+' continuation after it still holds parameters"""
+    i = seg.find('//')
+    if i >= 0:
+        seg = seg[:i]
+    m = _MOS_CMT.search(seg)
+    return (seg[:m.start()] if m else seg).rstrip()
+
+
+def mos_params(tok: List[str]) -> dict:
+    """k=v parameters of a MOSFET line's tokens after the model; stops at an inline comment ($ or //): the
+    $X= $Y= placement some extractors append are not parameters (a what-if parameter emitted after them
+    would be read as a comment)"""
+    out = {}
+    for p in tok:
+        if p.startswith('$') or p.startswith('//') or p.startswith(';'):
+            break
+        if '=' in p:
+            k, v = p.split('=', 1)
+            out[k] = v
+    return out
 
 
 LINE_NO = [0]
@@ -30,14 +64,19 @@ def _lines(path: Path) -> Iterator[str]:
     pending, start = None, 0
     with open(path, errors='replace') as f:
         for no, raw in enumerate(f, 1):
-            line = raw.rstrip('\n')
-            if line.startswith('+'):
-                pending = (pending or '') + ' ' + line[1:].strip()
+            line = raw.rstrip('\n').rstrip('\r')           # CRLF files too
+            if line.lstrip().startswith('+'):               # a continuation, also when indented
+                seg = line.lstrip()[1:].strip()
+                if pending is not None and pending[:1] in 'Mm':
+                    seg = mos_cut(seg)                      # MOSFET: comments end at their physical line
+                pending = (pending or '') + ' ' + seg
                 continue
             if pending is not None:
                 LINE_NO[0] = start
                 yield pending
-            pending, start = line, no
+            pending, start = line.lstrip(), no             # indented element lines too
+            if pending[:1] in 'Mm':
+                pending = mos_cut(pending)
     if pending is not None:
         LINE_NO[0] = start
         yield pending
@@ -75,16 +114,21 @@ def read(path, ground: str = 'VSS') -> Circuit:
             break
         if line.startswith('*|NET'):
             tok = line.split()
-            net = Net(name=_I(tok[1]), total_c=spice_value(tok[2]) if len(tok) > 2 else 0.0)
-            ckt.nets[net.name] = net
+            name, c_ = _I(tok[1]), spice_value(tok[2]) if len(tok) > 2 else 0.0
+            net = ckt.nets.get(name)
+            if net is None:
+                net = ckt.nets[name] = Net(name=name, total_c=c_)
+            else:                                        # the same net in two sections: one net (was: overwritten)
+                net.total_c += c_
             continue
-        if line.startswith('*|P') or line.startswith('*|I') or line.startswith('*|S'):
+        kind = pis(line)
+        if kind and net is not None:
             body = _PAREN.search(line).group(1).split()
             node = body[0] = _I(body[0])
-            if line.startswith('*|P'):
+            if kind == 'P':
                 xy = (float(body[3]), float(body[4])) if len(body) >= 5 else None
                 _add(ckt, net, Node(node, net.name, 'port', xy))
-            elif line.startswith('*|I'):
+            elif kind == 'I':
                 inst, term = _I(body[1]), _I(body[2])
                 xy = (float(body[5]), float(body[6])) if len(body) >= 7 else None
                 _add(ckt, net, Node(node, net.name, 'devterm', xy, inst, term))
@@ -118,7 +162,7 @@ def read(path, ground: str = 'VSS') -> Circuit:
         elif c0 == 'M':
             tok = line.split()
             tok[1:5] = [_I(x) for x in tok[1:5]]
-            params = shared_params(dict(p.split('=', 1) for p in tok[6:] if '=' in p))
+            params = shared_params(mos_params(tok[6:]))
             tok[5] = _I(tok[5])
             ckt.devices.append(Device(tok[0], 'M', dict(d=tok[1], g=tok[2], s=tok[3], b=tok[4]),
                                       tok[5], params))

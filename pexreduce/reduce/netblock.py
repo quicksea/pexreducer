@@ -105,13 +105,17 @@ def compact(ckt: Circuit, path_devices: Set[str], toggling: Set[str], tol: float
     gcap: Dict[str, float] = defaultdict(float)
     gcap_src: Dict[str, List[Tuple[str, float]]] = defaultdict(list)     # node -> [(original cap, value)]
     cc_keep: List[Cap] = []
+    self_cc: List[Cap] = []
     for c in ckt.caps:
         if not c.coupling:
             gcap[c.n1] += c.value
             gcap_src[c.n1].append((c.name, c.value))
             continue
         a, b = ckt.net_of(c.n1), ckt.net_of(c.n2)
-        if keep_cc and a in toggling and b in toggling and a != b:
+        if a == b and a is not None:             # both ends on one net (some extractors): kept between the
+            self_cc.append(c)                    # compact nodes its ends map to (dropped where they are one node)
+            continue
+        if keep_cc and a in toggling and b in toggling:
             cc_keep.append(c)
         else:                                    # static side = AC ground
             gcap[c.n1] += c.value
@@ -133,7 +137,8 @@ def compact(ckt: Circuit, path_devices: Set[str], toggling: Set[str], tol: float
         reduce_net(acc, net, net_nodes.get(net, []), res_by_net.get(net, ()), gcap, gcap_src, term_role, ports, sup,
                    path_devices, tol, r_floor, max_net_nodes, max_leaves, report)
 
-    return assemble(ckt, acc, cc_keep, ckt.net_of, ckt.total_cap, tol, report, cc_placement, cc_share)
+    return assemble(ckt, acc, cc_keep, ckt.net_of, ckt.total_cap, tol, report, cc_placement, cc_share,
+                    self_cc=self_cc)
 
 
 class _Sink:
@@ -147,7 +152,7 @@ class _Sink:
 
 
 def assemble(base: Circuit, acc: 'NetAcc', cc_keep, net_of, total_cap, tol: float, report: Optional[list],
-             cc_placement: str, cc_share: float, provenance: bool = True) -> Circuit:
+             cc_placement: str, cc_share: float, provenance: bool = True, self_cc=()) -> Circuit:
     """the compact circuit from what reduce_net() built over all nets: base = the circuit (name, ports, nets,
     devices, header, ground; its res / caps / nodes are not used); cc_keep = the coupling caps kept explicit
     (objects with name, n1, n2, value; iterated more than once), net_of(node) -> net, total_cap() -> {net: C}
@@ -222,6 +227,19 @@ def assemble(base: Circuit, acc: 'NetAcc', cc_keep, net_of, total_cap, tol: floa
             a = top(key, key[0])
             b = top(key, key[1])
             caps.append(Cap(f'Cc_{_safe(key[0])}__{_safe(key[1])}', a, b, pair_val[key], coupling=True))
+    # same-net coupling (both ends on one net): a cap between the compact nodes its ends map to, by their shares;
+    # the share whose ends land on one compact node is dropped (no charge moves through it)
+    sp: Dict[Tuple[str, str], float] = defaultdict(float)
+    for c in self_cc:
+        for an, fa in cmap.get(c.n1, [(rename.get(c.n1, c.n1), 1.0)]):
+            for bn, fb in cmap.get(c.n2, [(rename.get(c.n2, c.n2), 1.0)]):
+                if an != bn and fa * fb > 1e-9:
+                    k2 = tuple(sorted((an, bn)))
+                    sp[k2] += fa * fb * c.value
+                    if provenance:
+                        prov_cc[f'Cs_{_safe(k2[0])}__{_safe(k2[1])}'].append((c.name, fa * fb * c.value))
+    for (a, b), v in sorted(sp.items()):
+        caps.append(Cap(f'Cs_{_safe(a)}__{_safe(b)}', a, b, v, coupling=True))
     out.caps = caps
     for d in out.devices:
         d.terms = {k: rename.get(v, v) for k, v in d.terms.items()}
@@ -338,6 +356,52 @@ def reduce_net(acc: 'NetAcc', net: str, nodes: List[str], net_res, gcap, gcap_sr
     if drv and rx and any(len(v) > 1 for v in rx.values()):
         rx, rx_path = _split_hubs(net, nodes, drv, rx, rx_path, res_by_net.get(net, ()), tol, r_floor)
 
+    # receivers that share a node (several gates on one DSPF node: not xACT, other extractors) are one hub; a
+    # receiver on a driver node sits at D. Was: the later hub had no node of its own (renamed onto D, zero R).
+    drv_set = set(drv)
+    order = sorted(rx, key=lambda k: (k not in ports, not rx_path[k], k))   # an output port names its hub
+    pnode = {rx[k][0]: k for k in order if k in ports and rx[k] and rx[k][0] not in drv_set}   # port node -> hub
+    head = {k: k for k in order}                        # union-find over the other hubs, joined by shared nodes
+
+    def root(k):
+        while head[k] != k:
+            head[k] = head[head[k]]; k = head[k]
+        return k
+    owner: Dict[str, str] = {}
+    for k in order:
+        if k in ports:
+            continue
+        for n in rx[k]:
+            if n in drv_set or n in pnode:
+                continue
+            if n in owner:
+                a_, b_ = root(owner[n]), root(k)
+                if a_ != b_:                            # the earlier hub (path receivers first) represents both
+                    if order.index(a_) > order.index(b_):
+                        a_, b_ = b_, a_
+                    head[b_] = a_
+            else:
+                owner[n] = k
+    merged: Dict[str, List[str]] = {k: [n] for n, k in pnode.items()}
+    into: Dict[str, str] = {}                           # non-port component root -> the port hub it joins
+    for k in order:
+        if k in ports:
+            continue
+        r_ = root(k)
+        for n in rx[k]:
+            if n in pnode and r_ not in into:           # on an output port's node: one hub with that port
+                into[r_] = pnode[n]                     # (the first port; another port keeps its own node)
+    for k in order:
+        if k in ports:
+            continue
+        r_ = root(k)
+        tgt = into.get(r_, r_)
+        lst = merged.setdefault(tgt, [])
+        lst.extend(n for n in rx[k] if n not in drv_set and n not in pnode and n not in lst)
+        if tgt != k:
+            rx_path[tgt] = rx_path.get(tgt, False) or rx_path[k]
+    rx = defaultdict(list, {k: v for k, v in merged.items() if v})   # only on driver nodes: a leaf at D (dropped)
+    rx_path = {k: rx_path[k] for k in rx}
     if not drv or not rx:
         # lumped: one node carries all of the net's C
         lump = port_nodes[0] if port_nodes else f'{net}:n'

@@ -529,11 +529,13 @@ def _internal(cfg: dict, raw: dict, rel, lv_over=None) -> dict:
             e['monitor'] = MON.parse(e['monitor'])[1]    # (the cut's instance is the tool's own XDUT)
     cfg['levels']['pathcut'] = {'netlist': False, 'sim': False}   # the cut is the path: no path cut of it
     raw_lv = raw.get('levels') or {}
-    raw_pi, ov_pi = raw_lv.get('pi') or {}, (lv_over or {}).get('pi') or {}
-    pi_on = bool(ov_pi['sim']) if 'sim' in ov_pi else bool(raw_pi.get('sim') or raw_pi.get('netlist'))
-    cfg['levels']['pi'] = {'netlist': pi_on, 'sim': pi_on}   # pi: only when the yaml or --sim asks for it (info)
+    norm = lambda v: v if isinstance(v, dict) else ({'sim': bool(v)} if v is not None else {})   # pi: true too
+    raw_pi, ov_pi = norm(raw_lv.get('pi')), norm((lv_over or {}).get('pi'))
+    pi_sim = bool(ov_pi['sim']) if 'sim' in ov_pi else bool(raw_pi.get('sim'))
+    pi_net = bool(ov_pi['netlist']) if 'netlist' in ov_pi else bool(raw_pi.get('netlist') or raw_pi.get('sim'))
+    cfg['levels']['pi'] = {'netlist': pi_net or pi_sim, 'sim': pi_sim}   # only when the yaml / command line asks
     ov_sim = [v['sim'] for v in (lv_over or {}).values() if 'sim' in (v or {})]       # --sim given (none: all off)
-    nosim = (bool(ov_sim) and not any(ov_sim)) or (raw_lv.get('dspf') or {}).get('sim') is False   # netlists only
+    nosim = (not any(ov_sim)) if ov_sim else norm(raw_lv.get('dspf')).get('sim') is False   # the command line wins
     cfg['levels']['dspf'] = {'netlist': True, 'sim': not nosim}    # the cut DSPF: the reference of every level
     if nosim:
         for k in cfg['levels']:

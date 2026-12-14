@@ -58,8 +58,8 @@ def of(path) -> str:
     c = _load()
     with _lock:
         e = c.get(p)
-    if e and e[0] == st.st_size and e[1] == st.st_mtime_ns:
-        return e[2]
+    if e and e[0] == st.st_size and e[1] == st.st_mtime_ns and e[3:5] == [st.st_ctime_ns, st.st_ino]:
+        return e[2]                                      # (ctime, inode: a same-size edit with mtime put back)
     h = hashlib.sha256()
     try:
         with open(p, 'rb') as f:
@@ -69,6 +69,6 @@ def of(path) -> str:
         return ''
     v = h.hexdigest()
     with _lock:
-        c[p] = [st.st_size, st.st_mtime_ns, v]
+        c[p] = [st.st_size, st.st_mtime_ns, v, st.st_ctime_ns, st.st_ino]
     _save()
     return v

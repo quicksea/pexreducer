@@ -10,7 +10,7 @@ the block, the parent's net on a block port. subckts / blocks keep the hierarchy
 from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 
 @dataclass
@@ -39,8 +39,8 @@ class CdlInfo:
 def read(path, top: str) -> CdlInfo:
     lines, cur = [], ''
     for raw in Path(path).read_text(errors='replace').splitlines():
-        if raw.startswith('+'):
-            cur += ' ' + raw[1:]
+        if raw.lstrip().startswith('+'):                    # a continuation, also when indented
+            cur += ' ' + raw.lstrip()[1:]
             continue
         if cur:
             lines.append(cur)
@@ -82,11 +82,29 @@ def read(path, top: str) -> CdlInfo:
             cur = None
             continue
         if cur and tok and tok[0][:1].upper() == 'X':
-            args = [t for t in tok[1:] if '=' not in t and not t.startswith('$')]
-            info.subckts[cur].append((tok[0], args[-1].lstrip('/').strip(), args[:-1]))
+            pins, master = x_inst(tok[1:])
+            if master:
+                info.subckts[cur].append((tok[0], master, pins))
     info.top = info.canon(top)
     _flatten(info, info.top, '', {}, 0)
     return info
+
+
+def x_inst(tok: List[str]) -> Tuple[List[str], str]:
+    """tokens of a CDL X line (after the name) -> (pins, master): an inline comment / $-parameters end the line
+    ('$ text', '$PINS ..', '$X=..'), k=v parameters are not pins, the master may be '/INV' or '/ INV'"""
+    args = []
+    for t in tok:
+        if t.startswith('$') or t.startswith('//'):
+            break
+        if '=' not in t:
+            args.append(t)
+    if '/' in args:                                    # 'pins / MASTER'
+        i = args.index('/')
+        return args[:i], (args[i + 1] if i + 1 < len(args) else '')
+    if not args:
+        return [], ''
+    return args[:-1], args[-1].lstrip('/').strip()
 
 
 SUPPLIES = {'VDD', 'VSS', 'VCC', 'GND', 'VNW', 'VPW', '0'}

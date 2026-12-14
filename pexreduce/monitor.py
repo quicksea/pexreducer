@@ -92,14 +92,23 @@ def _interp(t: List[float], v: List[float], x: float) -> float:
 
 
 def _cross(t, v, level, after=0.0) -> Optional[float]:
+    """first time v passes `level` after `after`; samples exactly on the level count only when the waveform is on
+    the other side afterwards ([0, .5, 1] crosses at the .5 sample, [0, .5, .5] does not)"""
+    side = lambda x: (x > level) - (x < level)
     for i in range(1, len(t)):
         if t[i] < after:
             continue
         a, b = v[i - 1] - level, v[i] - level
-        if a == 0:
-            return t[i - 1]
         if a * b < 0:
-            return t[i - 1] + (t[i] - t[i - 1]) * (a / (a - b))
+            x = t[i - 1] + (t[i] - t[i - 1]) * (a / (a - b))
+            if x >= after:                               # the crossing itself after `after` (as psf.cross)
+                return x
+            continue
+        if a == 0 and t[i - 1] >= after and (i < 2 or v[i - 2] != level):   # a plateau's first sample only
+            s0 = next((side(x) for x in reversed(v[:i - 1]) if side(x)), 0)
+            s1 = next((side(x) for x in v[i:] if side(x)), 0)
+            if s0 and s1 and s0 != s1:
+                return t[i - 1]
     return None
 
 

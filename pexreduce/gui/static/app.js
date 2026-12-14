@@ -442,7 +442,7 @@ function renderBlockResults(c, r) {
     ${r.two_ref ? `<h3>Every level against both references <span class="muted" style="font-weight:400">· reduction = vs the cut DSPF; total = vs ${esc(r.two_ref.full_label || '')} (cut + reduction)${r.two_ref.full ? ': verify.target judges the total' : ': no full reference, the reduction is judged'}</span></h3>
       <table><tr><th>level</th><th class="n">reduction worst</th><th>reduction</th><th class="n">total worst</th><th>total</th></tr>${(r.two_ref.rows || []).map((x) => {
         const pc = (v) => v == null ? '—' : Number(v).toFixed(3) + ' %', t = x.total || {};
-        return `<tr><td>${esc(x.label)}</td><td class="n">${x.level === 'dspf' ? '(reference)' : pc(x.reduction.worst)}</td><td>${esc(x.reduction.status || '—')}</td><td class="n">${pc(t.worst)}</td><td class="${t.status === 'FAIL' ? 'err' : ''}">${esc(t.status || '—')}</td></tr>`;
+        return `<tr><td>${esc(x.label)}</td><td class="n">${x.level === 'dspf' ? '(reference)' : pc(x.reduction.worst)}</td><td>${esc(x.reduction.status || '—')}</td><td class="n">${pc(t.worst)}</td><td class="${String(t.status || '').startsWith('FAIL') ? 'err' : ''}">${esc(t.status || '—')}</td></tr>`;
       }).join('')}</table>` : ''}
     ${wfFigures(r, 'Waterfall from your testbench (full DSPF): inputs, the stage nets that switch and the outputs, sorted by the first 50 % crossing after the first input edge')}
     ${monFigures(r.monitor)}

@@ -95,9 +95,16 @@ def _results_dir(root: Path, cfg_rel: str) -> Path:
     """the config's output folder, only when it is a folder INSIDE the project's runs/ (never runs/ itself, never a
     folder elsewhere: a config whose output_dir points at the project, configs/ or another place is refused)"""
     out = project._out_dir(root, cfg_rel).resolve()
-    runs = (root / 'runs').resolve()
+    top = Path(root).resolve()
+    runs = (Path(root) / 'runs').resolve()
     if runs not in out.parents:
         raise ValueError(f'results of {cfg_rel} are in {out}, not in a folder under runs/: remove them by hand')
+    if runs == top or runs in top.parents:              # runs/ links to the project itself (or above it)
+        raise ValueError(f'runs/ points to {runs}, the project or a folder above it: remove results by hand')
+    if top in runs.parents and runs != top / 'runs':     # runs/ links into another part of the project (configs/):
+        raise ValueError(f'runs/ points to {runs} inside the project: remove results by hand')   # never move that
+    if out == top or top in out.parents and out.relative_to(top).parts[0] in ('configs', 'inputs', 'models'):
+        raise ValueError(f'results of {cfg_rel} resolve to {out}: remove them by hand')
     return out
 
 

@@ -512,6 +512,7 @@ def full_with_devices(ctx, dev_new, path: Path, inserts=None, base_dir='.') -> P
     """copy of the full DSPF with the device lines changed (parameters replaced or appended) and inserts added
     (elements moved by a series insert, the new elements before the last .ENDS). Line by line: the DSPF is never
     read into memory as a whole."""
+    from .adapters import xact_dspf as XD
     todo = dict(dev_new)
     moved, add = {}, []
     if inserts:
@@ -536,8 +537,9 @@ def full_with_devices(ctx, dev_new, path: Path, inserts=None, base_dir='.') -> P
                     if pat.search(stmt[m]):
                         stmt[m] = pat.sub(rf'\g<1>{k}={v}', stmt[m], count=1)
                         break
-                else:
-                    stmt[0] += f' {k}={v}'
+                else:                                    # before an inline comment ($ / //) of that line
+                    c0 = len(XD.mos_cut(stmt[0]))
+                    stmt[0] = stmt[0][:c0] + f' {k}={v}' + stmt[0][c0:]
         if moved:
             t2 = stmt[0].split()
             if t2 and t2[0] in moved:
@@ -557,7 +559,7 @@ def full_with_devices(ctx, dev_new, path: Path, inserts=None, base_dir='.') -> P
         stmt: List[str] = []
         for ln in fi:
             ln = ln.rstrip('\n')
-            if ln.startswith('+') and stmt:
+            if ln.lstrip().startswith('+') and stmt:
                 stmt.append(ln)
                 continue
             emit(stmt, fo)
@@ -1306,6 +1308,11 @@ def _block_waves(ctx, lv, units, wd: Path) -> dict:
     rows = [r for r in rows if r[1]]
     keep = {k for _, k, _ in rows} | set(srcs)
     wb, ww = psf.read_tran(raws[0], keep), psf.read_tran(raws[1], keep)
+    keep = {k for k in keep if k in wb and k in ww}       # traces read_tran dropped (non-numeric values): not drawn
+    rows = [r for r in rows if r[1] in keep]
+    srcs = [x for x in srcs if x in keep]
+    if 'time' not in wb or 'time' not in ww:
+        return {}
     tb, tw = wb['time'], ww['time']
     allv = [v for k in keep for v in wb[k]]
     lo, hi = min(allv + [0.0]), max(allv) if allv else 1.0

@@ -51,7 +51,7 @@ def _pi(path: Path):
 
 def _cdl(path: Path):
     """CDL -> {SUBCKT: {nets: {UPPER: name}, inst: {UPPER: (name, CELL)}, dev: {UPPER: (name, terms)}}}"""
-    text = re.sub(r'\n\+', ' ', path.read_text(errors='replace'))
+    text = re.sub(r'\n[ \t]*\+', ' ', path.read_text(errors='replace'))   # indented + too
     subs, cur = {}, None
     for ln in text.splitlines():
         w = ln.split()
@@ -68,10 +68,12 @@ def _cdl(path: Path):
         elif cur is not None and w[0][0] in 'XxMm':
             pins = [x for x in w[1:] if '=' not in x]
             if w[0][0] in 'Xx':
-                for p in pins[:-1]:
+                from ..adapters.cdl import x_inst            # same rules as the CDL reader ($ comments, /CELL)
+                xp, master = x_inst(w[1:])
+                for p in xp:
                     cur['nets'].setdefault(p.upper(), p)
-                if pins:
-                    cur['inst'][w[0].upper()] = (w[0], pins[-1].upper(), pins[:-1])
+                if master:
+                    cur['inst'][w[0].upper()] = (w[0], master.upper(), xp)
             else:
                 for p in pins[:4]:
                     cur['nets'].setdefault(p.upper(), p)
@@ -215,11 +217,11 @@ def search(root: Path, cfg_rel: str, q: str, ev: str = '', tol: str = '', limit:
         return dict(base, hint='type a net, device, pin or node name (any part of it)')
     stages = {}
     try:
-        for s in project.stages(root, cfg_rel).get('stages') or []:
+        for s in project.stages(root, cfg_rel, ev).get('stages') or []:   # the event picked, not the first
             stages.setdefault(str(s.get('net', '')).upper(), s['stage'])
     except Exception:
         pass
-    pif = sorted(d.glob('pi/*_pi.sp')) if ev else []
+    pif = sorted(d.glob('pi/*_pi.sp'))                 # event and block / internal runs (out/pi/) alike
     pi_dev, pi_net = (_cached(pif[0], _pi) or ({}, {})) if pif else ({}, {})
     cdlp = cfg['input'].get('cdl')
     subs = _cached(Path(cdlp), _cdl) if cdlp else None
@@ -237,18 +239,19 @@ def search(root: Path, cfg_rel: str, q: str, ev: str = '', tol: str = '', limit:
         dev, pin, net, dn, pn, rn = row
         same = pn == '='                                 # polygon node = the DSPF node (not repeated in the file)
         if net_hit:
-            a = nets.get(net)
+            a = nets.get(net.upper())                    # one row per net whatever the spelling (as the index)
             if a is None:
                 if len(nets) >= 60:
                     more = True
                     continue
-                a = nets[net] = dict(net=net, pins=0, polygon=[], reduced=[], dspf=[])
+                a = nets[net.upper()] = dict(net=net, pins=0, polygon=[], reduced=[], dspf=[])
             a['pins'] += 1
             a.setdefault('_pins', []).append((dev, pin))
             a['poly_same'] = a.get('poly_same', True) and same
             for k, v in (('dspf', dn), ('polygon', '' if same else pn), ('reduced', rn)):
                 if v and v not in a[k] and len(a[k]) < 12:
                     a[k].append(v)
+            a.setdefault('_terms', set()).update(x for x in (dn, '' if same else pn) if x)  # all: rc_of
             continue
         if len(pins) >= limit:
             more = True
@@ -259,11 +262,12 @@ def search(root: Path, cfg_rel: str, q: str, ev: str = '', tol: str = '', limit:
     for s_net, k in stages.items():                     # a stage net with no MOSFET pin (a port, say)
         if all(match(w, s_net.lower()) for w in used.lower().split()) and not any(n.upper() == s_net for n in nets):
             nets[s_net] = dict(net=s_net, pins=0, polygon=[], reduced=[], dspf=[])
-    rows = []
+    rows, terms_of = [], {}
     for n, a in sorted(nets.items(), key=lambda x: (x[0].upper() not in stages, x[0])):
         pl = a.pop('_pins', [])
+        terms_of[a['net']] = sorted(a.pop('_terms', ()))   # every terminal, not the 12 shown
         rows.append(dict(a, stage=stages.get(n.upper(), ''), pi=pi_net.get(n.upper(), []),
-                         cdl=cdl_net(subs, top, n) if subs else '', conn=connectivity(pl)))
+                         cdl=cdl_net(subs, top, a['net']) if subs else '', conn=connectivity(pl)))
     if len(rows) <= 3:                                   # B2: RC of the net on every level (small lists only)
         files = _level_files(cfg, out, d, ev, tol)
         bj = d / f'tol{tol}' / 'blocks.json'
@@ -276,8 +280,8 @@ def search(root: Path, cfg_rel: str, q: str, ev: str = '', tol: str = '', limit:
         except (OSError, ValueError):
             pass
         for r_ in rows:
-            terms = list(r_.get('dspf') or [])
-            r_['rc'] = {lv: rc_of(f, r_['net'], terms + list(r_.get('polygon') or [])) for lv, f in files.items()}
+            terms = terms_of.get(r_['net']) or list(r_.get('dspf') or []) + list(r_.get('polygon') or [])
+            r_['rc'] = {lv: rc_of(f, r_['net'], terms) for lv, f in files.items()}
             if r_['net'].upper() in rmax:
                 r_['rmax'] = round(float(rmax[r_['net'].upper()]), 1)
     extra = dict(used=used if used != q else '')
@@ -308,9 +312,9 @@ def _level_files(cfg, out: Path, d: Path, ev: str, tol: str) -> dict:
         got = sorted(g)
         return got[0] if got else None
     files = dict(dspf=cfg['input'].get('netlist'), polygon=first((d if ev else out).glob('polygon/*_polygon.sp')))
-    files['reduced'] = first(d.glob(f'tol{tol}/*_flat.sp')) if ev else first(d.glob(f'tol{tol}/*_tol{tol}.sp'))
-    if ev:
-        files['pi'] = first(d.glob('pi/*_pi.sp'))
+    files['reduced'] = ((first(d.glob(f'tol{tol}/*_flat.sp')) if ev else None)   # event mode: the flat copy;
+                        or first(d.glob(f'tol{tol}/*_tol{tol}.sp')))              # block / internal events: this
+    files['pi'] = first(d.glob('pi/*_pi.sp'))
     return {k: v for k, v in files.items() if v}
 
 
@@ -706,7 +710,7 @@ def complete(root: Path, cfg_rel: str, prefix: str, ev: str = '', tol: str = '',
         try:
             for t in ('net', 'dev', 'node'):
                 got += [x for (x,) in con.execute(f"SELECT name FROM {t} WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ?",
-                                                  (prefix.replace('_', '\\_').replace('%', '\\%') + '%', n))]
+                                                  (prefix.replace('\\', '\\\\').replace('_', '\\_').replace('%', '\\%') + '%', n))]
         finally:
             con.close()
     cdlp = cfg['input'].get('cdl')

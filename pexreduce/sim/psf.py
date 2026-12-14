@@ -15,7 +15,7 @@ def read_tran(path, keep=None, compact: bool = False) -> Dict[str, List[float]]:
     from array import array
     cols: Dict[str, List[float]] = {}
     new = (lambda: array('d')) if compact else list
-    on = False
+    on, bad = False, set()
     with open(path, errors='replace') as f:             # streamed: a full-node file can be GBs
         for ln in f:
             if not on:
@@ -28,12 +28,16 @@ def read_tran(path, keep=None, compact: bool = False) -> Dict[str, List[float]]:
             if keep is not None and key != 'time' and key not in keep:
                 continue
             try:
-                c = cols.get(key)
-                if c is None:
-                    c = cols[key] = new()
-                c.append(float(m.group(2)))
-            except ValueError:
-                pass
+                x = float(m.group(2))
+            except ValueError:                           # a non-numeric value: the trace is not used at all (a
+                bad.add(key)                             # dropped sample would shift it against time)
+                continue
+            c = cols.get(key)
+            if c is None:
+                c = cols[key] = new()
+            c.append(x)
+    for k in bad:
+        cols.pop(k, None)
     return cols
 
 
@@ -62,7 +66,9 @@ def cross(t: List[float], v: List[float], th: float, t0: float = 0.0, rising: Op
         up = a < th <= b
         dn = a > th >= b
         if (rising is None and (up or dn)) or (rising is True and up) or (rising is False and dn):
-            return t[i - 1] + (th - a) * (t[i] - t[i - 1]) / (b - a)
+            x = t[i - 1] + (th - a) * (t[i] - t[i - 1]) / (b - a)
+            if x >= t0:                                  # the interpolated crossing itself after t0, not only
+                return x                                 # the sample that ends its interval
     return None
 
 
@@ -73,6 +79,8 @@ def window(t: List[float], v: List[float], t0: float, t1: float) -> List[float]:
 
 
 def at(t: List[float], v: List[float], tq: float) -> float:
+    if t and tq <= t[0]:                                 # before the first sample: its value (no extrapolation)
+        return v[0]
     for i in range(1, len(t)):
         if t[i] >= tq:
             a = (tq - t[i - 1]) / (t[i] - t[i - 1]) if t[i] > t[i - 1] else 0.0

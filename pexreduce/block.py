@@ -81,7 +81,7 @@ def reduce_level(cfg: dict, clean, tol: float, supplies, report=None):
                             **netblock.limits(cfg, sorted(supplies)))
 
 
-def _net_nodes(ckt, nets) -> Dict[str, str]:
+def _net_nodes(ckt, nets, alts: Optional[Dict[str, List[str]]] = None) -> Dict[str, str]:
     """net -> one node of that net in this netlist (the node named like the net if there is one). A circuit with no
     nodes in memory (stream engine: the DSPF index): a device terminal node of the net (the DSPF *|I node; the
     polygon level keeps those names), a port by its name"""
@@ -89,26 +89,55 @@ def _net_nodes(ckt, nets) -> Dict[str, str]:
     out: Dict[str, str] = {}
     if ckt is None:
         return out
-    if not ckt.nodes:
-        for p in ckt.ports:
-            k = want.get(str(ckt.net_of(p) or p).upper())
-            if k is not None:
-                out[k] = p
-        for d in ckt.devices:
-            for t in ('d', 's', 'g', 'b'):
-                nd = d.terms.get(t)
-                k = want.get(str(ckt.net_of(nd) or nd).upper()) if nd else None
-                if k is not None and k not in out:
-                    out[k] = nd
-        return out
-    for n, nd in ckt.nodes.items():
+    ix = getattr(ckt, '_ix', None)                       # stream: the DSPF index; its loaded nodes (focus) vary
+    for n, nd in (ckt.nodes.items() if ix is None else ()):   # with what was asked before: not used (stable pick)
         net = nd.net if nd.net is not None else n
         k = want.get(str(net).upper())
         if k is None:
             continue
         if k not in out or n.upper() == k.upper():
             out[k] = n
+    if len(out) == len(want):
+        return out
+    # nets not in memory (stream engine, also after focus()): a port, a device terminal, else the DSPF index
+    for p in ckt.ports:
+        k = want.get(str(ckt.net_of(p) or p).upper())
+        if k is not None and k not in out:
+            out[k] = p
+    for d in ckt.devices:
+        for t in ('d', 's', 'g', 'b'):
+            nd = d.terms.get(t)
+            k = want.get(str(ckt.net_of(nd) or nd).upper()) if nd else None
+            if k is not None and k not in out:
+                out[k] = nd
+    if ix is not None:                                   # a net with no port and no transistor (R / C only): one of
+        up = {n.upper(): n for n in ix.net_idx}          # its DSPF nodes from the index (named like the net if so);
+        for k in [x for x in want.values() if x not in out]:   # alts: every candidate, for a level whose
+            nm = up.get(k.upper())                       # simplification may have removed the first (polygon)
+            if nm is None:
+                continue
+            nodes = list(ix.net_nodes(ix.net_idx[nm]))
+            if nodes:
+                cand = ([nm] if nm in nodes else []) + [x for x in nodes if x != nm]
+                out[k] = cand[0]
+                if alts is not None:
+                    alts[k] = cand
     return out
+
+
+def _present(path, names) -> set:
+    """the names that occur as whole tokens in a netlist file (read line by line)"""
+    want, got = set(names), set()
+    if not want:
+        return got
+    with open(path, errors='replace') as f:
+        for ln in f:
+            for t in ln.split():
+                if t in want:
+                    got.add(t)
+            if len(got) == len(want):
+                break
+    return got
 
 
 def _cdl_dropin(cdl, cdl_top: str, top: str, ports: List[str], wd: Path) -> str:
@@ -540,9 +569,11 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
                 pinmap.write(Path(L['netlist']).parent / 'pin_map.csv', ckt.devices, L['ckt'].devices, pdev,
                              ckt.net_of)
         _cache_netlists(cfg, out, levels, notes, extras, log)
-    if cfg.get('internal') and (LV.get('pi') or {}).get('sim'):   # internal: the simplest level, one C-R-C per net
+    pi_lv = LV.get('pi') or {}
+    if cfg.get('internal') and (pi_lv.get('netlist') or pi_lv.get('sim')):   # internal: one C-R-C per net
         L = _pi_level(cfg, ckt, sup, levels, top, out, log)
         if L is not None:
+            L['sim'] = bool(pi_lv.get('sim'))            # --netlists pi: written, not simulated
             levels.append(L)
     if cfg.get('internal') and cfg['input'].get('cdl') and LV['cdl']['sim']:   # the cut, every net an ideal wire
         levels.append(_ideal_level(ckt, out, top))
@@ -582,7 +613,16 @@ def _after_netlists(cfg, out, SIM, LV, t0, ckt, top, sup, ports, levels, notes, 
                 items, miss = _cdl_init(cfg['input']['cdl'], cfg['input'].get('top') or top, inets, _Volts)
                 items = [(f'Xcdl.{n}', v) for n, v in items]      # inside the drop-in wrapper
             else:
-                m = _net_nodes(L['ckt'] if L.get('ckt') is not None else ckt, inets)   # stream polygon: DSPF names
+                alts: Dict[str, List[str]] = {}
+                m = _net_nodes(L['ckt'] if L.get('ckt') is not None else ckt, inets, alts)  # stream polygon: DSPF names
+                if alts and L['level'] == 'polygon':     # R/C-only nets: a node the polygon netlist still has
+                    have = _present(L['netlist'], {x for c in alts.values() for x in c})
+                    for k, cand in alts.items():
+                        hit = next((x for x in cand if x in have), None)
+                        if hit is None:
+                            m.pop(k, None)
+                        else:
+                            m[k] = hit
                 items = [(m[n], v) for n, v in inets.items() if n in m]
                 miss = [n for n in inets if n not in m]
             if miss:
@@ -832,6 +872,9 @@ def _waves(out: Path, ckt, sup, sim_dir: Path, stages: List[dict], log, max_rows
         log('   waveform charts skipped: the testbench saved no input port of the block')
         return {}
     wf0 = psf.read_tran(raw, set(key.values()))
+    if 'time' not in wf0:
+        return {}
+    key = {n: k for n, k in key.items() if k in wf0}     # a trace read_tran dropped (non-numeric values): not drawn
     wf = {'time': wf0['time']}
     for n, k in key.items():                             # waves.py reads ports by name, inside nodes as XDUT.<node>
         if k in wf0:

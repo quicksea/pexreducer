@@ -737,6 +737,7 @@ def overview_svg(red, sel, event, cdl, toggling, title, path, highlight=None) ->
     if cdl is not None and getattr(cdl, 'blocks', None) and getattr(event, 'sources', None):
         svg = _overview_hier(cells, blocks, cdl, _sources(event), sel.outputs, title, stage, highlight)
     else:
+        _PORT_Y.clear()                                  # (was: port rows left over from the previous drawing)
         svg, rep = top_svg(cells, blocks, _sources(event), sel.outputs, title, stage, highlight=highlight)
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)

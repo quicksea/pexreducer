@@ -140,8 +140,9 @@ def collect(red, sel, event, cdl, toggling) -> Tuple[Dict[str, Cell], Dict[str, 
         parent[r.n2] = r.n1
         rval[r.n2] = r.value
     def height(n):
-        h = 0.0
-        while n in parent:
+        h, seen = 0.0, set()
+        while n in parent and n not in seen:            # a net kept as extracted can hold R loops
+            seen.add(n)
             h += rval[n]; n = parent[n]
         return h
     # one pass over the elements, grouped by net (was: every element scanned once per net, quadratic)

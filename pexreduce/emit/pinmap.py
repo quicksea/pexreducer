@@ -53,7 +53,7 @@ def write(path, dspf_devices: Iterable, red_devices: Iterable, poly_devices: Opt
     return path
 
 
-DB_VERSION = 2                      # pin_map.sqlite layout; another number: rebuilt on first use
+DB_VERSION = 3                      # pin_map.sqlite layout; another number: rebuilt on first use
 
 
 def db_path(csv_path) -> Path:
@@ -96,10 +96,10 @@ def index(csv_path) -> Path:
                 dev[d] = [off, 1]
             else:
                 e[1] += 1
-            a = net.get(n)
+            a = net.get(n.upper())                   # case variants are one net (the table is NOCASE: was dropped)
             if a is None:
-                a = net[n] = array('q')
-            a.append(off)
+                a = net[n.upper()] = (n, array('q'))
+            a[1].append(off)
             if dn and dn != f'{d[1:]}:{pin}':
                 node.setdefault(dn, n)
             if pn and pn != '=':
@@ -113,7 +113,7 @@ def index(csv_path) -> Path:
                           'CREATE TABLE net(name TEXT PRIMARY KEY COLLATE NOCASE, offs BLOB) WITHOUT ROWID;'
                           'CREATE TABLE node(name TEXT PRIMARY KEY COLLATE NOCASE, net TEXT) WITHOUT ROWID;')
         con.executemany('INSERT OR IGNORE INTO dev VALUES (?,?,?)', ((k, v[0], v[1]) for k, v in dev.items()))
-        con.executemany('INSERT OR IGNORE INTO net VALUES (?,?)', ((k, v.tobytes()) for k, v in net.items()))
+        con.executemany('INSERT OR IGNORE INTO net VALUES (?,?)', ((nm, v.tobytes()) for nm, v in net.values()))
         con.executemany('INSERT OR IGNORE INTO node VALUES (?,?)', node.items())
         con.commit()
     finally:

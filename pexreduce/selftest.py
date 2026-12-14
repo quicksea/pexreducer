@@ -112,6 +112,10 @@ def main(root: str = '.') -> int:
         _reuse_checks(check)
     except Exception as e:
         check('reuse: checks ran', False, f'{type(e).__name__}: {e}')
+    try:
+        _reader_checks(check)
+    except Exception as e:
+        check('readers: checks ran', False, f'{type(e).__name__}: {e}')
 
     n_imp = sum(1 for x in ok if x.startswith('import '))
     print(f'selftest: {len(ok)} of {len(ok) + len(bad)} checks passed ({n_imp} modules imported, GUI checked)')
@@ -353,6 +357,19 @@ def _internal_checks(check) -> None:
         rows = _json.loads((td / 'report.json').read_text())['two_ref']['rows']
         check('internal: levels judged on the total error vs the full DSPF (cut + reduction); none: block verdict',
               rc_ok == 0 and rc_bad == 1 and rc_none is None and rows[1]['reduction']['status'] == 'PASS')
+        (td / 'report.json').write_text(_json.dumps(dict(levels=[
+            dict(level='dspf', label='DSPF of the cut', measures={'d_y': 100e-12, 's_y': 20e-12}),
+            dict(level='polygon', label='polygon', measures=None),                 # netlist only
+            dict(level='tol0.3', label='reduced tol 0.3', measures={'d_y': 101e-12, 's_y': 20e-12},
+                 result=dict(worst=1.0, status='PASS', err={'d_y': 1.0}))])))
+        rc_ns = I._two_ref(td, bc, {'d_y': 101e-12, 's_y': 20e-12}, 'the full DSPF', lambda *a: None)
+        r2 = {r['level']: r['total']['status'] for r in _json.loads((td / 'report.json').read_text())['two_ref']['rows']}
+        rc_miss = I._two_ref(td, bc, {'d_y': 101e-12, 's_y': None}, 'the full DSPF', lambda *a: None)
+        r3 = {r['level']: r['total']['status'] for r in _json.loads((td / 'report.json').read_text())['two_ref']['rows']}
+        check('internal total: a level not simulated is "not simulated" (never a FAIL); a measure the full reference '
+              'lacks fails the total (reference missing)',
+              rc_ns == 0 and r2['polygon'] == 'not simulated' and r2['tol0.3'] == 'PASS' and rc_miss == 1
+              and r3['tol0.3'].startswith('FAIL (reference missing: s_y'))
     check('internal: coupling to a removed net goes to the ground rail given (not a fixed VSS)',
           [(c.n1, c.n2, c.coupling) for c in cc.caps] == [('Y', 'GNDX', False)] and cc.ground == 'GNDX')
     ag = {}
@@ -376,6 +393,9 @@ def _internal_checks(check) -> None:
     tf = [i * 0.5e-12 for i in range(160)]
     vf = [min(1.0, max(0.0, (x - 20e-12) / 40e-12)) for x in tf]
     ec, ef = I.edge_sampling(tc, vc, 0.0, 1.0, 0.0, 1e-9), I.edge_sampling(tf, vf, 0.0, 1.0, 0.0, 1e-9)
+    from .sim import psf as _P2
+    check('psf.cross: a crossing interpolated before t0 is not returned (the next one after t0 is)',
+          _P2.cross([0.0, 100e-12, 200e-12, 300e-12], [0.0, 1.0, 0.0, 1.0], 0.5, 80e-12, True) == 250e-12)
     tp = [i * 1e-12 for i in range(400)]
     ramp = lambda a, b: [min(1.0, max(0.0, (x - a) / 40e-12)) - min(1.0, max(0.0, (x - b) / 40e-12)) for x in tp]
     pulse, edge = ramp(100e-12, 250e-12), ramp(100e-12, 1.0)
@@ -384,11 +404,18 @@ def _internal_checks(check) -> None:
     spike = [0.7 * max(0.0, 1 - abs(x - 60e-12) / 20e-12) for x in tp]         # past 50 %, back before 90 %
     late = [max(a, b) for a, b in zip(spike, ramp(200e-12, 1.0))]               # then the real edge at 200 ps
     fl = I.first_edge(tp, late, 0.0, 1.0, 0.0, 399e-12)
+    # 70 % glitch, back to 20 % (never below 10 %), then the real edge: no slew of its own -> not measured
+    g20 = [0.2 + 0.5 * max(0.0, 1 - abs(x - 60e-12) / 20e-12) if x < 100e-12 else
+           0.2 + 0.8 * min(1.0, max(0.0, (x - 200e-12) / 40e-12)) for x in tp]
+    g20[0] = 0.0
+    ew = I.edge_window(tp, g20, 'rise', 0.0, 1.0, 0.0, 399e-12)
+    ewc = I.edge_window(tp, late, 'rise', 0.0, 1.0, 0.0, 399e-12)      # back to 0 V: its own 10 % crossing
     check('internal: a target pulse (up and down again in the window) is measured on its first edge; a bump '
           'that never crosses mid-supply stays a glitch',
           fp is not None and fp[0] == 'rise' and abs(fp[1] - 120e-12) < 1e-15 and abs(fp[2] - 270e-12) < 1e-15
           and fe_ is not None and fe_[0] == 'rise' and fe_[2] is None and fg is None
-          and fl is not None and fl[0] == 'rise' and abs(fl[1] - 220e-12) < 1e-15)
+          and fl is not None and fl[0] == 'rise' and abs(fl[1] - 220e-12) < 1e-15
+          and ew[0] > 60e-12 and ew[2] is None and ewc[2] is not None and ewc[2] >= ewc[0] > 60e-12)
     check('internal: the source sampling of an edge (few points: a noise-floor note)',
           ec is not None and ec[1] < 10 and abs(ec[2] - 4e-12) < 1e-15 and ef is not None and ef[1] >= 10 and
           I.edge_sampling(tc, [0.5] * 20, 0.0, 1.0, 0.0, 1e-9) is None)
@@ -444,6 +471,14 @@ def _internal_checks(check) -> None:
         cn, _ = C.load(td / 'i0.yaml', {'levels': lvo('netlist', ('polygon',))})
         cs, _ = C.load(td / 'i0.yaml', {'levels': lvo('sim', ('dspf', 'reduced'))})
         cx, _ = C.load(td / 'i0.yaml', {'levels': lvo('sim', ())})
+        (td / 'ip.yaml').write_text(base + 'levels: {pi: true, dspf: {sim: false}}\n')
+        cp1, _ = C.load(td / 'ip.yaml')
+        cp2, _ = C.load(td / 'ip.yaml', {'levels': lvo('sim', ('dspf', 'reduced'))})
+        cp3, _ = C.load(td / 'i0.yaml', {'levels': {k: dict(netlist=k == 'pi', sim=False) for k in C.LEVELS}})
+        check('internal levels: pi: true shorthand; yaml dspf.sim false = netlists only, but --sim wins; '
+              '--netlists pi --sim none writes the pi netlist without simulating it',
+              cp1['levels']['pi']['netlist'] and not cp1['levels']['dspf']['sim'] and cp2['levels']['dspf']['sim']
+              and cp2['levels']['reduced']['sim'] and cp3['levels']['pi'] == {'netlist': True, 'sim': False})
         check('internal + command line: --netlists alone keeps the simulations; --sim dspf,reduced leaves pi off; '
               '--sim none simulates nothing',
               cn['levels']['dspf']['sim'] and cn['levels']['reduced']['sim'] and not cs['levels']['pi']['sim']
@@ -498,6 +533,9 @@ def _internal_checks(check) -> None:
     from .ir import Device as _Dev
     devs = [_Dev('MXA/MM0', 'M', {'d': 'NET1:3', 's': 'VSS', 'g': 'A', 'b': 'VSS'}, 'nmos_rvt')]
     nof = lambda x: {'NET1:3': 'NET1'}.get(x, x)
+    check('monitor: a sample exactly on 50 % is a crossing only when the waveform passes it ([0,.5,1] yes, '
+          '[0,.5,.5] no)', _MON._cross([0, 1, 2], [0.0, 0.5, 1.0], 0.5) == 1 and
+          _MON._cross([0, 1, 2], [0.0, 0.5, 0.5], 0.5) is None)
     check('monitor: names are case-insensitive (v(xdut.net1) finds NET1; mxa/mm0:d finds MXA/MM0)',
           _MON.anchor('net1', devs, nof, []) == ('pin', 'MXA/MM0', 'd') and
           _MON.anchor('mxa/mm0:d', devs, nof, []) == ('pin', 'MXA/MM0', 'd'))
@@ -517,6 +555,20 @@ def _internal_checks(check) -> None:
             _WI._SIMDIRS.clear()
     check('what-if: a failed measure is explained with SPICE units and continuation lines (val=250m = 0.25 V)',
           'OUT never crosses 0.25 V' in why)
+    from .adapters import xact_dspf as _XD
+    from . import stream as _STX
+    with _tf.TemporaryDirectory() as tdx:
+        tdx = Path(tdx)
+        base_d = tdx / 'a.dspf'
+        base_d.write_text('*|DSPF 1.0\n.SUBCKT T A\n+ Y VDD VSS\n*|NET A 1f\n*|P (A I 0 0 0)\n*|NET Y 1f\n'
+                          '*|P (Y O 0 0 0)\nC1 A 0 1f\nC2 Y 0 1f\n.ENDS\n')
+        odd = tdx / 'b.dspf'
+        odd.write_bytes(base_d.read_text().replace('\n+ Y', '\n   + Y').replace('\n', '\r\n').encode())
+        pa, pb = _XD.read(base_d).ports, _XD.read(odd).ports
+        with open(odd, 'rb') as f:
+            lg = [x[2] for x in _STX._logical(f)]
+    check('DSPF readers: an indented + continuation and CRLF line ends read like the plain file (memory and stream)',
+          pa == pb == ['A', 'Y', 'VDD', 'VSS'] and any(x.startswith('.SUBCKT T A Y VDD VSS') for x in lg))
     from .gui import manage as _MG                       # the What-if tab's "remove all" change files
     with _tf.TemporaryDirectory() as tdm:
         tdm = Path(tdm)
@@ -538,8 +590,20 @@ def _internal_checks(check) -> None:
             guarded = False
         except ValueError:
             guarded = True
-        check('GUI: removing results never moves a folder outside runs/ (output_dir: .. refused)',
-              guarded and (tdm / 'configs' / 'bad.yaml').exists())
+        (tdm / 'configs' / 'arch').mkdir()
+        (tdm / 'configs' / 'ok.yaml').write_text('name: ok\nmode: block\ntestbench: tb.sp\noutput_dir: ../runs/arch\n')
+        (tdm / 'runs').rmdir()
+        (tdm / 'runs').symlink_to(tdm / 'configs', target_is_directory=True)   # runs/ aliased into configs/
+        try:
+            _MG.delete_results(tdm, 'configs/ok.yaml')
+            alias_ok = False
+        except ValueError:
+            alias_ok = True
+        (tdm / 'runs').unlink()
+        (tdm / 'runs').mkdir()
+        check('GUI: removing results never moves a folder outside runs/ (output_dir: .. refused; runs/ linked into '
+              'configs/ refused)', guarded and alias_ok and (tdm / 'configs' / 'bad.yaml').exists()
+              and (tdm / 'configs' / 'arch').is_dir())
         check('GUI: "remove all" change files go to one trash entry; a run config is refused',
               refused and r.get('moved') == 2 and not list((tdm / 'configs' / 'whatif' / 'gui').glob('*.yaml'))
               and (tdm / 'configs' / 'run.yaml').exists())
@@ -618,8 +682,16 @@ def _reuse_checks(check) -> None:
         evcfg = {'simulator': {'includes': [str(tmp / 'wrap.inc')]}}
         n1 = NC.sim_inputs(evcfg)
         (tmp / 'corner_tt.lib').write_text('.param vt=0.40\n')
-        check('netcache: a nested .lib under simulator.includes changes the event netlist / state key',
-              NC.sim_inputs(evcfg) != n1)
+        old_big = SP._REUSE_BIG
+        SP._REUSE_BIG = 10                                    # wrap.inc counts as a large file: scanned by lines
+        try:
+            n2 = NC.sim_inputs(evcfg)
+            (tmp / 'corner_tt.lib').write_text('.param vt=0.45\n')
+            n3 = NC.sim_inputs(evcfg)
+        finally:
+            SP._REUSE_BIG = old_big
+        check('netcache: a nested .lib under simulator.includes changes the event netlist / state key, also '
+              'behind a large wrapper file', NC.sim_inputs(evcfg) != n1 and n2 != n3)
         check('reuse: a .lib corner file included by an include changes the simulation keys',
               SP.reuse_key(d, 'tb.sp') != k1 and SP._key(d, 'tb.sp') != s1)
         src, dst = tmp / 'srcsim', tmp / 'dstsim'
@@ -675,6 +747,332 @@ def _reuse_checks(check) -> None:
         w1, w2 = psf.read_tran(f), psf.read_tran(f, compact=True)
         check('psf: compact columns hold the same values', list(w2['a']) == w1['a'] and list(w2['time']) == w1['time'])
         check('psf: window by bisection', psf.window(w2['time'], w2['a'], 1e-12, 3e-12) == w1['a'][1:4])
+
+
+def _reader_checks(check) -> None:
+    """DSPF / CDL / PSF readers, netblock corner cases, lookup and drawings (second external review)"""
+    import signal
+    import sqlite3
+    from .adapters import xact_dspf as XD, cdl as CDLR
+    from . import stream as STX
+    from .ir import Cap, Circuit, Device, Net, Node, Res
+    from .reduce import netblock as NB
+    from .emit import canvas_gate as CG, readable as RD, pinmap as PM
+    from .sim import psf as PSF
+    from .gui import lookup as LK
+    d = Path(tempfile.mkdtemp(prefix='pexreduce_rd_'))
+    try:
+        f = d / 'm.dspf'
+        f.write_text('.SUBCKT TOP A Y VDD VSS\n*|POWER_NET VDD\n*|NET A 1f\n*|P (A I 0 0 0)\n'
+                     '*|I (XI0/MM0:g XI0/MM0 g I 0 0 0)\n  R1 A XI0/MM0:g 10 $lvl=1\n  C1 XI0/MM0:g VSS 1f\n'
+                     '*|NET Y 1f\n*|P (Y O 0 0 0)\n*|I (XI0/MM0:d XI0/MM0 d B 0 0 0)\nR2 XI0/MM0:d Y 10 $lvl=1\n'
+                     '*|INSTANCE_SECTION\n'
+                     '  MXI0/MM0 XI0/MM0:d XI0/MM0:g VSS VSS nmos w=0.5u l=0.05u $X=12.3 $Y=45.6\n.ENDS\n')
+        ck, ix = XD.read(f), STX.Index(f).scan()
+        st = ck.stats()
+        check('DSPF readers: *|POWER_NET / *|INSTANCE_SECTION are not node lines, indented R/C/M are read, '
+              'M-line $X/$Y are not parameters (memory and stream)',
+              st['R'] == 2 and st['C'] == 1 and st['devices'] == 1 and ck.devices[0].params == {'w': '0.5u', 'l': '0.05u'}
+              and ix.devices[0].params == ck.devices[0].params and len(ix.devices) == 1, f'{st} {ck.devices[0].params}')
+        f2 = d / 'dup.dspf'
+        f2.write_text('.SUBCKT TOP A VDD VSS\n*|NET A 1f\n*|P (A I 0 0 0)\n*|S (A:1 0 0)\nR1 A A:1 10\n'
+                      '*|NET A 1f\n*|S (A:2 0 0)\nR2 A:1 A:2 10\n.ENDS\n')
+        try:
+            STX.Index(f2).scan(); refused = False
+        except SystemExit:
+            refused = True
+        check('DSPF readers: a net in two *|NET sections is one net (memory), refused with a message (stream)',
+              XD.read(f2).nets['A'].nodes == ['A', 'A:1', 'A:2'] and refused)
+        # netblock: two receivers on one node keep the wire R; same-net coupling is not ground C
+        ck = Circuit(name='TOP', ports=['IN', 'OUT', 'VDD', 'VSS'], ground='VSS')
+        ck.nets['NET'] = Net('NET', 0.0, ['drv', 'far'])
+        for n, nt, k in (('drv', 'NET', 'devterm'), ('far', 'NET', 'devterm'), ('IN', 'IN', 'port'),
+                         ('OUT', 'OUT', 'port'), ('VDD', 'VDD', 'port'), ('VSS', 'VSS', 'port')):
+            ck.nodes[n] = Node(n, nt, k)
+        ck.devices = [Device('MX0/MM0', 'M', dict(d='drv', g='IN', s='VSS', b='VSS'), 'nmos'),
+                      Device('MX1/MM0', 'M', dict(d='OUT', g='far', s='VSS', b='VSS'), 'nmos'),
+                      Device('MX2/MM0', 'M', dict(d='OUT', g='far', s='VSS', b='VSS'), 'nmos')]
+        ck.res = [Res('R1', 'drv', 'far', 500.0, 'M1')]
+        ck.caps = [Cap('C1', 'far', 'VSS', 1e-15, ('M1',), None, False),
+                   Cap('Cs', 'drv', 'far', 0.5e-15, ('M1',), None, True)]
+        red = NB.compact(ck, {'MX0/MM0', 'MX1/MM0'}, {'NET'}, tol=0.3)
+        g1, g2 = red.devices[1].terms['g'], red.devices[2].terms['g']
+        gc = sum(c.value for c in red.caps if not c.coupling)
+        check('netblock: two receivers on one node share a hub behind the wire R; same-net Cc is not ground C',
+              g1 == g2 and g1 != red.devices[0].terms['d'] and abs(sum(r.value for r in red.res) - 500) < 1e-6
+              and abs(gc - 1e-15) < 1e-20, f'{g1} {g2} {[(r.n1, r.n2, r.value) for r in red.res]} {gc}')
+        # canvas_gate: an R loop (net kept as extracted) does not hang the drawing
+        c3 = Circuit(name='TOP', ports=['A', 'VDD', 'VSS'], ground='VSS')
+        c3.nets['CLK'] = Net('CLK', 0.0, ['n1', 'n2'])
+        c3.nodes['n1'], c3.nodes['n2'] = Node('n1', 'CLK', 'sub'), Node('n2', 'CLK', 'sub')
+        c3.res = [Res('R1', 'n1', 'n2', 10.0, 'M1'), Res('R2', 'n2', 'n1', 10.0, 'M1')]
+        c3.caps = [Cap('C1', 'n1', 'VSS', 1e-15, ('M1',), None, False)]
+
+        class _S:
+            tie, path_devices = {}, set()
+
+        def _late(*_):
+            raise TimeoutError
+        old = signal.signal(signal.SIGALRM, _late)
+        signal.alarm(5)
+        try:
+            CG.collect(c3, _S(), {'VDD', 'VSS'}, [], {'CLK'}); done = True
+        except TimeoutError:
+            done = False
+        finally:
+            signal.alarm(0); signal.signal(signal.SIGALRM, old)
+        check('drawing: an R loop in a kept net does not hang the gate schematic', done)
+        # readable: nested instance -> local device name MM0, subckt name without '/'
+
+        class _Ev:
+            name, rising, t_trig, supplies, static, trigger_pin = 'E0', True, 1e-9, {'VDD': 0.7, 'VSS': 0.0}, {}, 'IN'
+
+        class _Sel:
+            path_devices, tie, outputs = {'MXPE0/XFA0/MM0'}, {}, ['OUT']
+        c4 = Circuit(name='TOP', ports=['IN', 'OUT', 'VDD', 'VSS'], ground='VSS')
+        for n in ('IN', 'OUT', 'VDD', 'VSS'):
+            c4.nets[n] = Net(n, 0.0, [n]); c4.nodes[n] = Node(n, n, 'port')
+        c4.devices = [Device('MXPE0/XFA0/MM0', 'M', dict(d='OUT', g='IN', s='VSS', b='VSS'), 'nmos')]
+        txt = RD.write(c4, d / 'r.sp', cdl=None, event=_Ev(), sel=_Sel(), toggling={'IN', 'OUT'}).read_text()
+        check('readable: a nested instance keeps the local device name and a subckt name without /',
+              '\nMM0 ' in txt and '.subckt cell_XPE0_XFA0 ' in txt and 'MFA0' not in txt)
+        # CDL instance lines: $ comments, /CELL and / CELL
+        check('CDL: X line master read past $ comments and / (reader and Name lookup alike)',
+              CDLR.x_inst('A Y VDD VSS /INV $ comment'.split()) == (['A', 'Y', 'VDD', 'VSS'], 'INV')
+              and CDLR.x_inst('A Y / INV $PINS x=y'.split()) == (['A', 'Y'], 'INV'))
+        (d / 'l.cdl').write_text('.SUBCKT INV A Y VDD VSS\n.ENDS\n.SUBCKT TOP A Y VDD VSS\n'
+                                 'XI0 A Y VDD VSS /INV $ comment\n.ENDS\n')
+        check('Name lookup: CDL instance master with /CELL and a $ comment',
+              LK._cdl(d / 'l.cdl')['TOP']['inst']['XI0'] == ('XI0', 'INV', ['A', 'Y', 'VDD', 'VSS']))
+        # PSF: a non-scalar value leaves no empty column; at() before the first sample is that sample
+        (d / 'b.psf').write_text('HEADER\nTRACE\n"time" "float"\n"v1" "float"\nVALUE\n"time" 0.0\n"v1" (1.0 2.0)\nEND\n')
+        check('PSF: a non-scalar value adds no empty column; at() does not extrapolate before t[0]',
+              'v1' not in PSF.read_tran(d / 'b.psf') and PSF.at([0.0, 1e-9], [0.0, 0.7], -0.5e-9) == 0.0)
+        # pin map index: case variants of a net are one entry with every row
+        (d / 'pm.csv').write_text('device,pin,net,dspf_node,polygon_node,reduced_node\n'
+                                  'MX1/MM0,g,clk,X1/MM0:g,=,clk:a\nMX2/MM0,g,CLK,X2/MM0:g,=,CLK:b\n')
+        con = sqlite3.connect(str(PM.index(d / 'pm.csv')))
+        try:
+            offs = con.execute("SELECT offs FROM net WHERE name='clk'").fetchone()
+        finally:
+            con.close()
+        check('pin map: nets differing only in case keep all their rows', offs is not None and len(offs[0]) == 16)
+        # Name lookup RC: every terminal of a net with more than 12 pins
+        lines = ['.SUBCKT TOP CLK VDD VSS', '*|NET CLK 20f', '*|P (CLK I 0 0 0)']
+        rows = ['device,pin,net,dspf_node,polygon_node,reduced_node']
+        for i in range(20):
+            lines += [f'*|I (XI{i}/MM0:g XI{i}/MM0 g I 0 0 0)', f'R{i} CLK XI{i}/MM0:g 10 $lvl=1',
+                      f'Cg_{i} XI{i}/MM0:g VSS 1f']
+            rows.append(f'MXI{i}/MM0,g,CLK,XI{i}/MM0:g,=,CLK:XI{i}')
+        (d / 'lk.dspf').write_text('\n'.join(lines + ['.ENDS', '']))
+        (d / 'run' / 'tol0.3').mkdir(parents=True)
+        (d / 'run' / 'tol0.3' / 'pin_map.csv').write_text('\n'.join(rows) + '\n')
+        (d / 'tb.sp').write_text('* tb\n')
+        (d / 'lk.yaml').write_text(f'name: lk\nmode: block\ninput:\n  netlist: {d / "lk.dspf"}\n  top: TOP\n'
+                                   f'testbench: {d / "tb.sp"}\noutput_dir: {d / "run"}\n')
+        res = LK.search(d, 'lk.yaml', 'CLK', '', '0.3')
+        rc = ((res.get('nets') or [{}])[0].get('rc') or {}).get('dspf') or {}
+        check('Name lookup: RC of a net with more than 12 pins counts every pin', rc.get('R') == 20
+              and abs(rc.get('C', 0) - 20) < 1e-6, f'{res.get("error")} {rc}')
+        # netblock: a receiver bridging two others merges all three (was: one left with no node, 1 mohm to D)
+        ck = Circuit(name='TOP', ports=['IN', 'OUT', 'VDD', 'VSS'], ground='VSS')
+        ck.nets['NET'] = Net('NET', 0.0, ['drv', 'n1', 'n2'])
+        for n in ('drv', 'n1', 'n2'):
+            ck.nodes[n] = Node(n, 'NET', 'devterm')
+        for n in ('IN', 'OUT', 'VDD', 'VSS'):
+            ck.nodes[n] = Node(n, n, 'port')
+        ck.devices = [Device('MX0/MM0', 'M', dict(d='drv', g='IN', s='VSS', b='VSS'), 'nmos')] + [
+            Device(f'MX{i}/MM{j}', 'M', dict(d='OUT', g=g, s='VSS', b='VSS'), 'nmos')
+            for i, j, g in ((1, 0, 'n1'), (2, 0, 'n2'), (3, 0, 'n1'), (3, 1, 'n2'))]
+        ck.res = [Res('R1', 'drv', 'n1', 500.0, 'M1'), Res('R2', 'n1', 'n2', 10.0, 'M1')]
+        ck.caps = [Cap('C1', 'n1', 'VSS', 1e-15, ('M1',), None, False), Cap('C2', 'n2', 'VSS', 1e-15, ('M1',), None, False)]
+        red = NB.compact(ck, {d_.name for d_ in ck.devices}, {'NET'}, tol=0.3)
+        check('netblock: receivers joined through a third one are one hub behind the wire R',
+              len({d_.terms['g'] for d_ in red.devices[1:]}) == 1 and min(r.value for r in red.res) >= 500,
+              f'{[d_.terms["g"] for d_ in red.devices]} {[(r.n1, r.n2, r.value) for r in red.res]}')
+        # block._net_nodes: nets outside the nodes in memory (a focused StreamCircuit) via ports / devices
+
+        class _Part:
+            nodes = {'a1': Node('a1', 'A', 'sub')}
+            ports = ['P']
+            devices = [Device('MX1/MM0', 'M', dict(d='X1/MM0:d', g='g1', s='VSS', b='VSS'), 'nmos')]
+
+            def net_of(self, n):
+                return {'a1': 'A', 'P': 'P', 'X1/MM0:d': 'B'}.get(n, n)
+        from . import block as BLK
+        check('block: init nets outside a focused circuit are still found (port, device terminal)',
+              BLK._net_nodes(_Part(), ['A', 'B', 'P']) == {'A': 'a1', 'B': 'X1/MM0:d', 'P': 'P'})
+        # include scan of a large file: .inc lines too; an extracted DSPF is not scanned
+        from .sim import spectre as SPX
+        (d / 'sub.pm').write_text('* m\n')
+        (d / 'w.lib').write_text('* big wrapper\n.inc "sub.pm"\n' + '* pad\n' * 50)
+        (d / 'x.dspf').write_text('*|DSPF 1.0\n.include "sub.pm"\n' + '* pad\n' * 50)
+        old_big = SPX._REUSE_BIG
+        SPX._REUSE_BIG = 10
+        try:
+            t1 = [q.name for q in SPX.include_tree(f'.include "{d / "w.lib"}"\n', d)]
+            t2 = [q.name for q in SPX.include_tree(f'.include "{d / "x.dspf"}"\n', d)]
+        finally:
+            SPX._REUSE_BIG = old_big
+        check('cache keys: a large wrapper\'s .inc is followed, a large DSPF\'s .include too (byte scan)',
+              t1 == ['w.lib', 'sub.pm'] and t2 == ['x.dspf', 'sub.pm'], f'{t1} {t2}')
+        # stream: a node line before the first *|NET is skipped, as the memory reader does
+        (d / 'pre.dspf').write_text('.SUBCKT TOP A VDD VSS\n*|P (A I 0 0 0)\n*|NET A 1f\n*|P (A I 0 0 0)\n'
+                                    'R1 A A:1 10\n.ENDS\n')
+        ixp = STX.Index(d / 'pre.dspf').scan()
+        check('DSPF readers: a node line before any *|NET is skipped (memory and stream)',
+              list(ixp.net_nodes(0)) == ['A', 'A:1'] and XD.read(d / 'pre.dspf').stats()['nodes'] == 2)
+        # readable: nested instance-local nodes and their monitor paths
+        c5 = Circuit(name='TOP', ports=['IN', 'OUT', 'VDD', 'VSS'], ground='VSS')
+        for n in ('IN', 'OUT', 'VDD', 'VSS'):
+            c5.nets[n] = Net(n, 0.0, [n]); c5.nodes[n] = Node(n, n, 'port')
+        c5.nets['XPE0/XFA0/n1'] = Net('XPE0/XFA0/n1', 0.0, ['XPE0/XFA0/n1'])
+        c5.nodes['XPE0/XFA0/n1'] = Node('XPE0/XFA0/n1', 'XPE0/XFA0/n1', 'sub')
+        c5.devices = [Device('MXPE0/XFA0/MM0', 'M', dict(d='OUT', g='IN', s='XPE0/XFA0/n1', b='VSS'), 'nmos')]
+        npth = {}
+        txt5 = RD.write(c5, d / 'r5.sp', cdl=None, event=_Ev(), sel=_Sel(), toggling={'IN', 'OUT'},
+                        node_paths=npth).read_text()
+        check('readable: a nested instance\'s own node is local in its subckt, its path inst.node',
+              '\nMM0 OUT IN n1 VSS' in txt5 and npth.get('XPE0/XFA0/n1') == 'XPE0/XFA0.n1', str(npth))
+        from . import monitor as MON
+        check('monitor: a crossing before `after` is not returned',
+              MON._cross([0.0, 0.9, 1.1, 2.0], [0.0, 0.0, 0.7, 0.7], 0.35, after=1.05) is None)
+        check('monitor: a plateau on the level is one crossing, at its first sample (none if that is before after)',
+              MON._cross([0, 1, 2, 3], [0, .5, .5, 1], .5, after=1.5) is None
+              and MON._cross([0, 1, 2, 3], [0, .5, .5, 1], .5) == 1)
+        # third review round ------------------------------------------------------------------------------
+        # an output port on a receiver's node names the hub (the port stays connected)
+        cz = Circuit(name='T', ports=['Z', 'A', 'VSS'], ground='VSS')
+        cz.nets['N'] = Net('N', 0.0, ['D', 'Z'])
+        cz.nodes['D'], cz.nodes['Z'] = Node('D', 'N', 'devterm'), Node('Z', 'N', 'port')
+        for n in ('A', 'VSS'):
+            cz.nets[n] = Net(n, 0.0, [n]); cz.nodes[n] = Node(n, n, 'port')
+        cz.devices = [Device('MDRV', 'M', dict(d='D', g='A', s='VSS', b='VSS'), 'nm'),
+                      Device('MX/MM0', 'M', dict(d='A', g='Z', s='VSS', b='VSS'), 'nm')]
+        cz.res = [Res('Rw', 'D', 'Z', 100.0, 'M1')]
+        cz.caps = [Cap('C1', 'Z', 'VSS', 1e-15, ('M1',), None, False)]
+        rz = NB.compact(cz, {'MDRV', 'MX/MM0'}, {'N', 'A'}, tol=0.3)
+        check('netblock: a gate on an output port\'s node joins the port (the port keeps its wire R)',
+              rz.devices[1].terms['g'] == 'Z' and [(r.n1, r.n2, r.value) for r in rz.res] == [('N:drv', 'Z', 100.0)],
+              f'{rz.devices[1].terms} {[(r.n1, r.n2, r.value) for r in rz.res]}')
+        # same-net coupling across a resistor stays a cap between the two compact nodes
+        ck.caps = [Cap('C1', 'n1', 'VSS', 1e-15, ('M1',), None, False), Cap('Cs', 'drv', 'n2', 0.5e-15, ('M1',), None, True)]
+        rs = NB.compact(ck, {d_.name for d_ in ck.devices}, {'NET'}, tol=0.3)
+        cs = [(c_.n1, c_.n2, c_.value) for c_ in rs.caps if c_.name.startswith('Cs_')]
+        check('netblock: a same-net coupling cap across the wire R is kept between its compact nodes',
+              len(cs) == 1 and abs(cs[0][2] - 0.5e-15) < 1e-21 and cs[0][0] != cs[0][1], str(cs))
+        # stream: the init node of a net does not depend on what was focused before
+        (d / 'fo.dspf').write_text('.subckt T A VSS\n*|NET A 0\n*|P (A I 0 0 0)\n*|NET N 1f\n*|S (N:1 0 0)\n'
+                                   '*|I (G M1 G I 0 0 0)\nR1 N:1 G 1\nCc_1 A N:1 1f\n* Instance Section\n'
+                                   'M1 A G VSS VSS NM\n.ends T\n')
+        sc = STX.StreamCircuit(STX.Index(d / 'fo.dspf').scan())
+        b0 = BLK._net_nodes(sc, ['N'])
+        sc.focus({'A'})
+        check('block: a stream init node is the same before and after focus()', b0 == BLK._net_nodes(sc, ['N']) == {'N': 'G'},
+              f'{b0} {BLK._net_nodes(sc, ["N"])}')
+        # includes: a child of a large wrapper changes the cross-run reuse key; a same-size edit with the mtime put
+        # back is seen; .inc inside a large DSPF and INCLUDE's whitespace forms are found
+        import os as _os
+        (d / 'inc').mkdir()
+        (d / 'inc' / 'a.inc').write_text('a')
+        (d / 'inc' / 'b.inc').write_text('b')
+        (d / 'inc' / 'wrapper.inc').write_text('.inc a.inc\n' + '* padding\n' * 20)
+        (d / 'inc' / 'tb.sp').write_text('.inc wrapper.inc\n')
+        old_big = SPX._REUSE_BIG
+        SPX._REUSE_BIG = 64
+        try:
+            k1 = SPX.reuse_key(d / 'inc', 'tb.sp')
+            (d / 'inc' / 'a.inc').write_text('changed')
+            k2 = SPX.reuse_key(d / 'inc', 'tb.sp')
+            w = d / 'inc' / 'wrapper.inc'
+            SPX.include_text(w)
+            st_ = w.stat()
+            w.write_text(w.read_text().replace('a.inc', 'b.inc'))
+            _os.utime(w, ns=(st_.st_atime_ns, st_.st_mtime_ns))
+            memo_ok = 'b.inc' in SPX.include_text(w)
+            forms = []
+            for txt in ('*|DSPF 1.0\n.inc a.inc\n', '* x\n.inc\v a.inc\n'):
+                (d / 'inc' / 'f.inc').write_text(txt + '* padding\n' * 20)
+                forms.append(SPX.includes(SPX.include_text(d / 'inc' / 'f.inc')))
+        finally:
+            SPX._REUSE_BIG = old_big
+        check('cache keys: a large wrapper\'s child changes the reuse key; same-size edits are seen; .inc in a DSPF',
+              k1 != k2 and memo_ok and forms == [['a.inc'], ['a.inc']], f'{k1 != k2} {memo_ok} {forms}')
+        # edge_window: after a glitch back to 0 a slow full rise keeps its slew; a glitch alone is no edge
+        from . import internal as INT
+        ew = INT.edge_window([0, 10, 20, 30, 40, 60, 100], [0, 0, .7, 0, .2, .6, 1], 'rise', 0, 1, 0, 100)
+        eg = INT.edge_window([0, 10, 20, 30, 60, 100], [0, 0, .7, 0, 0, 0], 'rise', 0, 1, 0, 100)
+        check('internal: slew after a glitch starts at its return (a slow edge keeps its slew); a glitch is no edge',
+              ew[2] is not None and 30 <= ew[2] <= 35 and eg[1] is None, f'{ew} {eg}')
+        # two references: a measure the cut has and the full reference lacks fails the total (measures: all)
+        (d / 'tr').mkdir()
+        (d / 'tr' / 'report.json').write_text(json.dumps({'levels': [
+            {'level': 'dspf', 'measures': {'d_y': 1., 's_y': 2.}}, {'level': 'tol0.3', 'measures': {'d_y': 1., 's_y': 2.}}]}))
+        rc_ = INT._two_ref(d / 'tr', {'verify': {'target': .05, 'measures': 'all', 'abs': {}, 'fail_exit_code': 1}},
+                           {'d_y': 1.}, 'full', lambda *_: None)
+        sts = [r_['total']['status'] for r_ in json.loads((d / 'tr' / 'report.json').read_text())['two_ref']['rows']]
+        check('internal: a cut measure missing from the full reference fails the total (measures: all)',
+              rc_ == 1 and all(x.startswith('FAIL (reference missing: s_y') for x in sts), f'{rc_} {sts}')
+        # GUI delete guard: runs/ linked to the project itself
+        from .gui import manage as MG, project as PJ
+        from unittest.mock import patch as _patch
+        pr_ = d / 'proj'
+        (pr_ / 'configs').mkdir(parents=True)
+        (pr_ / 'docs').mkdir()
+        (pr_ / 'runs').symlink_to(pr_, target_is_directory=True)
+        with _patch.object(PJ, '_out_dir', return_value=pr_ / 'runs' / 'docs'):
+            try:
+                MG._results_dir(pr_, 'configs/t.yaml'); refused = False
+            except ValueError:
+                refused = True
+        check('gui: results are never deleted through a runs/ that links to the project itself', refused)
+        # readable: XA/XB and XA_XB get two subckt names
+        c6 = Circuit('T', ports=['VSS'])
+        c6.nodes['VSS'] = Node('VSS', 'VSS')
+        for dn in ('MXA/XB/MM0', 'MXA_XB/MM0'):
+            c6.devices.append(Device(dn, 'M', dict.fromkeys('dgsb', 'VSS'), 'NM'))
+        from types import SimpleNamespace as _NS
+        t6 = RD.write(c6, d / 'r6.sp', sel=_NS(path_devices={x.name for x in c6.devices}, outputs=[]),
+                      event=_NS(supplies=['VSS'], trigger_pin='VSS', name='e', rising=True, t_trig=0, static={}),
+                      toggling=set()).read_text()
+        sn = [ln.split()[1] for ln in t6.splitlines() if ln.startswith('.subckt')]
+        check('readable: instance paths that differ only by / vs _ get distinct subckt names', len(sn) == len(set(sn)), str(sn))
+        # MOSFET comments end at their physical line; a what-if parameter goes before the comment
+        (d / 'mc.dspf').write_text('.subckt T D G S B\nM1 D G S B NM w=1u $X=2\n    + l=1u\nM2 D G S B NM w=1u//note\n.ends T\n')
+        from . import whatif as WI
+        v6 = WI.full_with_devices(_NS(dspf_path=str(d / 'mc.dspf')), {'M1': {'nf': '2'}}, d / 'mc2.dspf')
+        pm = [x.params for x in XD.read(d / 'mc.dspf').devices]
+        pm2 = [x.params for x in XD.read(v6).devices]
+        pst = [x.params for x in STX.Index(v6).scan().devices]
+        check('DSPF readers: a MOSFET comment ends at its line (+ l=1u is read); what-if nf is not commented out',
+              pm == [{'w': '1u', 'l': '1u'}, {'w': '1u'}] and pm2[0] == {'w': '1u', 'nf': '2', 'l': '1u'} and pst == pm2,
+              f'{pm} {pm2} {pst}')
+        # PSF: a trace with a non-numeric sample is not used (it would shift against time)
+        (d / 'bad.tran').write_text('VALUE\n"time" 0\n"v" 0\n"time" 1\n"v" invalid\n"time" 2\n"v" 1\n')
+        check('PSF: a trace with a non-numeric sample is dropped whole', 'v' not in PSF.read_tran(d / 'bad.tran'))
+        # Name lookup: an internal event folder's reduced netlist (block-mode name)
+        (d / 'e2' / 'tol0.3').mkdir(parents=True)
+        (d / 'e2' / 'tol0.3' / 'T_tol0.3.sp').write_text('.subckt T A\n.ends T\n')
+        check('Name lookup: the reduced netlist of an internal event folder is found',
+              str(LK._level_files({'input': {}}, d, d / 'e2', 'e2', '0.3').get('reduced', '')).endswith('T_tol0.3.sp'))
+        # fourth review round
+        ix4 = STX.Index(d / 'fo.dspf').scan()
+        check('stream: a same-net Cs_ element name leads to its net (what-if focus)',
+              STX.nets_of_tokens(ix4, ['Cs_N_1__G']) == ['N'], str(STX.nets_of_tokens(ix4, ['Cs_N_1__G'])))
+        t_ = [0.0, 1.00e-9, 1.09e-9, 1.10e-9, 1.12e-9, 1.15e-9, 1.20e-9, 1.94e-9, 1.95e-9, 2.00e-9]
+        v_ = [0.0, 0.0, 0.0, 0.35, 0.50, 0.35, 0.0, 0.0, 0.35, 0.56]
+        tf_, x5_, _ = INT.edge_window(t_, v_, 'rise', 0.0, 0.7, 1.00e-9, 2.00e-9)
+        check('internal: a glitch before an edge still going at the window end is skipped too',
+              x5_ is not None and abs(x5_ - 1.95e-9) < 1e-12 and 1.15e-9 < tf_ < 1.95e-9, f'{tf_} {x5_}')
+        co = Circuit(name='T', ports=['A', 'VSS'], ground='VSS')
+        co.nets['A'] = Net('A', 0.0, ['A'])
+        co.nodes['A'] = Node('A', 'A', 'port')
+        co.caps = [Cap('Cx', 'p', 'q', 1e-15, (), None, True)]      # ends on no net (orphan)
+        ro = NB.compact(co, set(), {'A'}, tol=0.3)
+        check('netblock: a coupling cap on no net is not taken for a same-net one',
+              not [c_ for c_ in ro.caps if c_.name.startswith('Cs_')], str([(c_.name, c_.n1, c_.n2) for c_ in ro.caps]))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _block_checks(check) -> None:

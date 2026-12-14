@@ -30,6 +30,7 @@ import numpy as np
 
 from .ir import Cap, Circuit, Device, Net, Node, Res, shared_params, spice_value
 from .reduce import lossless, netblock, polygon
+from .adapters.xact_dspf import pis as _pis, mos_params as _mos_params, mos_cut as _mos_cut   # same rules as the in-memory reader
 
 _I = sys.intern
 _ATTR = re.compile(r'\$(\w+)=(\S+)')
@@ -46,12 +47,17 @@ def _logical(f, first_no: int = 1):
         line = raw.decode('utf-8', 'replace').rstrip('\n').rstrip('\r')
         here = pos
         pos += len(raw)
-        if line.startswith('+'):
-            pending = (pending or '') + ' ' + line[1:].strip()
+        if line.lstrip().startswith('+'):                    # a continuation, also when indented (as _lines)
+            seg = line.lstrip()[1:].strip()
+            if pending is not None and pending[:1] in 'Mm':
+                seg = _mos_cut(seg)
+            pending = (pending or '') + ' ' + seg
             continue
         if pending is not None:
             yield start, sno, pending
-        pending, start, sno = line, here, no
+        pending, start, sno = line.lstrip(), here, no      # indented element lines too (as _lines)
+        if pending[:1] in 'Mm':
+            pending = _mos_cut(pending)
     if pending is not None:
         yield start, sno, pending
 
@@ -176,6 +182,9 @@ class Index:
                         self.net_end[cur] = off
                     cur = len(self.nets)
                     name = _I(tok[1])
+                    if name in self.net_idx:            # sections must be one contiguous byte range per net
+                        raise SystemExit(f'reduce.engine stream: net {name} has two *|NET sections (line {lno}); '
+                                         'use reduce.engine: memory (it merges them)')
                     self.nets.append(name)
                     self.net_idx[name] = cur
                     self.net_c.append(spice_value(tok[2]) if len(tok) > 2 else 0.0)
@@ -183,7 +192,9 @@ class Index:
                     self.net_line.append(lno)
                     self.net_end.append(0)
                     continue
-                if line.startswith('*|P') or line.startswith('*|I') or line.startswith('*|S'):
+                if _pis(line):
+                    if cur < 0:                          # a node line before any *|NET: skipped, as the memory reader
+                        continue
                     body = line[line.index('(') + 1:line.rindex(')')].split()
                     self._add_node(body[0], cur)
                     continue
@@ -230,7 +241,7 @@ class Index:
                 elif c0 == 'M':
                     tok = line.split()
                     tok[1:5] = [_I(x) for x in tok[1:5]]
-                    params = shared_params(dict(p.split('=', 1) for p in tok[6:] if '=' in p))
+                    params = shared_params(_mos_params(tok[6:]))
                     tok[5] = _I(tok[5])
                     self.devices.append(Device(tok[0], 'M', dict(d=tok[1], g=tok[2], s=tok[3], b=tok[4]),
                                                tok[5], params))
@@ -308,15 +319,15 @@ class Index:
             data = f.read(self.net_end[k] - self.net_off[k])
         import io
         for _, lno, line in _logical(io.BytesIO(data), self.net_line[k]):
-            if line.startswith('*|P') or line.startswith('*|I') or line.startswith('*|S'):
+            if _pis(line):
                 body = line[line.index('(') + 1:line.rindex(')')].split()
                 node = body[0] = _I(body[0])
                 if self.node_net[self.nid[node]] != k or node in nodes:
                     continue
-                if line.startswith('*|P'):
+                if _pis(line) == 'P':
                     xy = (float(body[3]), float(body[4])) if len(body) >= 5 else None
                     nodes[node] = Node(node, net, 'port', xy)
-                elif line.startswith('*|I'):
+                elif _pis(line) == 'I':
                     xy = (float(body[5]), float(body[6])) if len(body) >= 7 else None
                     nodes[node] = Node(node, net, 'devterm', xy, _I(body[1]), _I(body[2]))
                 else:
@@ -492,10 +503,10 @@ def nets_of_tokens(ix: 'Index', tokens, cinfo=None) -> List[str]:
             net = (getattr(cinfo, 'inst_pins', {}).get(inst.upper()) or {}).get(pin.upper())
             net = ix.net_of(net) or (net if net in ix.net_idx else None) if net else None
         if net is None:
-            body = re.sub(r'^(R|Cg|Cc|C)_', '', t)
+            body = re.sub(r'^(R|Cg|Cc|Cs|C)_', '', t)
             hits = [v for k, v in safe.items() if body == k or body.startswith(k + '_')]
             net = max(hits, key=len) if hits else None
-            if t.startswith('Cc_') and '__' in body:
+            if t.startswith(('Cc_', 'Cs_')) and '__' in body:
                 hits2 = [v for k, v in safe.items() if body.split('__', 1)[1] == k
                          or body.split('__', 1)[1].startswith(k + '_')]
                 if hits2:
@@ -793,6 +804,10 @@ class _Prep:
         self.cc_end = np.zeros(len(names), bool)
         self.cc_end[n1a[self.kept_rows]] = True
         self.cc_end[n2a[self.kept_rows]] = True
+        self_mask = mcpl & (ka >= 0) & (ka == kb)          # same-net coupling: kept between compact nodes
+        self.self_rows, self.self_vals, self.self_k = mf[self_mask], ix.m_val[self_mask], ka[self_mask]
+        self.cc_end[n1a[self.self_rows]] = True
+        self.cc_end[n2a[self.self_rows]] = True
         # total C per net (ckt.total_cap() of the cleaned circuit), for coupling placement auto
         self.tot: Dict[str, float] = {}
         if lim['cc_placement'] == 'auto':
@@ -836,7 +851,9 @@ class _Prep:
                 gsrc[c.n1].append((c.name, v))
                 continue
             a, b = ix.net_of(c.n1), ix.net_of(c.n2)
-            if self.keep_cc and a in self.tog and b in self.tog and a != b:
+            if a == b:                                    # same-net coupling: dropped, as netblock.compact
+                continue
+            if self.keep_cc and a in self.tog and b in self.tog:
                 continue
             gcap[c.n1] += v
             gcap[c.n2] += v
@@ -905,8 +922,11 @@ class ProvBuilder:
         base = Circuit(name=ix.name, ports=list(ix.ports),
                        nets={ix.nets[j]: Net(ix.nets[j], ix.net_c[j]) for j in todo}, devices=[], ground=ix.ground)
         rep2: list = []
+        sm = np.isin(pr.self_k, np.array(sorted(todo), dtype=pr.self_k.dtype)) if len(pr.self_k) else \
+            np.zeros(0, bool)
         netblock.assemble(base, sub, _KeptCc(ix, pr.kept_rows[touch], pr.kept_vals[touch]), ix.net_of,
-                          lambda: pr.tot, self.tol, rep2, pr.lim['cc_placement'], pr.lim['cc_share'], provenance=True)
+                          lambda: pr.tot, self.tol, rep2, pr.lim['cc_placement'], pr.lim['cc_share'], provenance=True,
+                          self_cc=_KeptCc(ix, pr.self_rows[sm], pr.self_vals[sm]))
         return next(b for b in rep2 if b.get('kind') == 'provenance')
 
 
@@ -1154,7 +1174,7 @@ def block_netlists(cfg: dict, out: Path, log=print):
         T = time.time()
         rep = reps[tol]
         red = netblock.assemble(base, accs[tol], kept, ix.net_of, lambda: pr.tot, tol, rep, lim['cc_placement'],
-                                lim['cc_share'], provenance=prov_on)
+                                lim['cc_share'], provenance=prov_on, self_cc=_KeptCc(ix, pr.self_rows, pr.self_vals))
         for b in rep:
             if b.get('kind') in ('kept', 'lumped') and b.get('note'):
                 notes.append(f"tol {tol:g}: net {b.get('net')}: {b['note']}")
@@ -1260,7 +1280,7 @@ def ideal_wire(ix: 'Index') -> tuple:
             seen[i] = 1
             if i not in top:
                 kind[i] = k_
-    started = False
+    started = in_net = False
     with open(ix.path, 'rb') as f:
         for _, _, line in _logical(f):
             c = line[:1]
@@ -1268,9 +1288,11 @@ def ideal_wire(ix: 'Index') -> tuple:
                 started = line[:8].lower().startswith('.subckt')
                 continue
             if c == '*':
-                if line.startswith('*|I') or line.startswith('*|P') or line.startswith('*|S'):
+                if line.startswith('*|NET'):
+                    in_net = True
+                elif in_net and _pis(line):              # (before any *|NET: skipped, as the index does)
                     body = line[line.index('(') + 1:line.rindex(')')].split()
-                    first(nid[body[0]], 2 if line.startswith('*|I') else 1)
+                    first(nid[body[0]], 2 if _pis(line) == 'I' else 1)
                 continue
             if c in ('R', 'r'):
                 tok = line.split(None, 3)

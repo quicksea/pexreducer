@@ -205,6 +205,40 @@ def first_edge(t, v, lo: float, hi: float, t0: float, t_end: float) -> Optional[
     return None
 
 
+def edge_window(t, v, kind: str, lo: float, hi: float, t0: float, t_end: float):
+    """one waveform's own measure window for a target edge: -> (t_from, x50, ts) where t_from is past any glitch
+    before the edge (0.0: none), x50 the edge's 50 % time, ts the slew start (None: the edge has no 10 % / 90 %
+    crossing of its own after the glitch, so its slew is not measured). Each waveform (source, cut levels, full
+    DSPF, CDL) is judged on its own: a glitch at a different time on another netlist is skipped there."""
+    mid = (lo + hi) / 2
+    r = kind == 'rise'
+    fe = first_edge(t, v, lo, hi, t0, t_end)
+    back = None                                          # the skipped glitch's return across mid-supply
+    if fe is None or fe[0] != kind:                      # no full edge: one that is still going at the window end
+        xo = [x for x in crossings(t, v, mid, not r) if t0 <= x <= t_end]     # counts (it reaches 50 %); one that
+        x50 = next((x for x in crossings(t, v, mid, r) if t0 <= x <= t_end    # turns back is a glitch, no edge
+                    and not any(y > x for y in xo)), None)
+        t_from = 0.0
+        skipped = [x for x in crossings(t, v, mid, None) if x50 is not None and t0 <= x < x50]
+        if skipped:                                      # a glitch before that edge: skipped as for a full edge
+            back = skipped[-1]
+            t_from = (back + x50) / 2
+    else:
+        x50 = fe[1]
+        skipped = [x for x in crossings(t, v, mid, None) if t0 <= x < x50]
+        back = skipped[-1] if skipped else None
+        t_from = (back + x50) / 2 if skipped else 0.0
+    if x50 is None:
+        return t_from, None, None
+    lv = lo + (0.1 if r else 0.9) * (hi - lo)
+    own = [x for x in crossings(t, v, lv, r) if max(t0, back) <= x <= x50] if back is not None else \
+        [x for x in crossings(t, v, lv, r) if x <= x50]
+    if back is not None and not own:                    # past a glitch the edge starts above 10 % (below 90 %)
+        return t_from, x50, None
+    ts = guard(t, v, lv, own[-1]) if own else max(0.0, x50 - 50e-12)
+    return t_from, x50, (max(ts, back) if back is not None else ts)   # slew: from the glitch's return, not t_from
+
+
 def _upto(t, v, t_end) -> Tuple[List[float], List[float]]:
     """the samples up to t_end, with the value at t_end interpolated (a ramp across t_end keeps its slope)"""
     import bisect
@@ -530,8 +564,8 @@ def cut(ckt: Circuit, sel: dict, sup: Set[str], trig: str, targets: List[str], n
 def _cdl_lines(text: str) -> List[str]:
     out, cur = [], None
     for ln in text.splitlines():
-        if ln.startswith('+') and cur is not None:
-            cur += ' ' + ln[1:].strip()
+        if ln.lstrip().startswith('+') and cur is not None:     # indented continuations too
+            cur += ' ' + ln.lstrip()[1:].strip()
             continue
         if cur is not None:
             out.append(cur)
@@ -555,7 +589,8 @@ def cut_cdl(cdl_path, top: str, kept_devices, out_file: Path, name: str) -> Opti
     ports = [x for x in lines[i0].split()[2:] if '=' not in x]
     want = {_inst_top(d) for d in kept_devices}
     kept, gone = [], []
-    nets_of = lambda w: ([x for x in w[1:-1] if '=' not in x] if w[0][:1].upper() == 'X' else w[1:5])
+    from .adapters.cdl import x_inst
+    nets_of = lambda w: (x_inst(w[1:])[0] if w[0][:1].upper() == 'X' else w[1:5])
     for ln in lines[i0 + 1:i1]:
         w = ln.split()
         if not w or w[0][:1] in '*$.':
@@ -1154,14 +1189,25 @@ def main(cfg: dict, log=print) -> int:
             if x1 is None:
                 raise SystemExit(f'target {n}: its {r} does not cross mid-supply between {tb_ * 1e9:.4g} ns and the '
                                  f'window end {t_end * 1e9:.4g} ns in the source simulation (window: longer?)')
-            ts = min(tb_, slew_start(t, vt, k, x1, lo, hi))   # a faster level's edge (CDL) starts after tb_
+            tf_own, _, ts_own = edge_window(t, vt, k, lo, hi, guard(t, vt, mid, t_trig), t_end)
+            no_slew = ts_own is None and getattr(states.get(n), 't_from', 0.0) > 0
+            if getattr(states.get(n), 't_from', 0.0) > 0 and ts_own is not None:
+                ts = ts_own                              # past a skipped glitch: its own 10 % crossing after the return
+            else:
+                ts = min(tb_, slew_start(t, vt, k, x1, lo, hi))   # a faster level's edge (CDL) starts after tb_
             m = measure(t, tw, t, vt, k, t_trig, t_end, lo, hi, rising, ta, tb_, ts=ts)
             meas.append(f'.measure tran d_{s} trig {trig_node} val={mid:.9g} td={g(ta)} {"rise" if rising else "fall"}=1 '
                         f'targ {tn} val={mid:.9g} td={g(tb_)} {r}=1')
-            a, b = (0.1, 0.9) if k == 'rise' else (0.9, 0.1)
-            meas.append(f'.measure tran s_{s} trig {tn} val={lo + a * span:.9g} td={g(ts)} {r}=1 '
-                        f'targ {tn} val={lo + b * span:.9g} td={g(ts)} {r}=1')
-            ref[f'd_{s}'], ref[f's_{s}'] = m.get('d'), m.get('s')
+            ref[f'd_{s}'] = m.get('d')
+            if no_slew:                                  # past the glitch the edge has no 10 % crossing of its own
+                states[n].no_slew = True
+                notes.append(f'target {n}: no slew measured (s_{s}): after the skipped glitch its edge starts above '
+                             f'{"10" if k == "rise" else "90"} % (it never came back down)')
+            else:
+                a, b = (0.1, 0.9) if k == 'rise' else (0.9, 0.1)
+                meas.append(f'.measure tran s_{s} trig {tn} val={lo + a * span:.9g} td={g(ts)} {r}=1 '
+                            f'targ {tn} val={lo + b * span:.9g} td={g(ts)} {r}=1')
+                ref[f's_{s}'] = m.get('s')
         else:
             upw = bool(states.get(n) and states[n].pre < mid)
             m = measure(t, tw, t, vt, k, t_trig, t_end, lo, hi, rising, ta, tb_, up=upw)
@@ -1351,16 +1397,20 @@ def _ref_measures(cfg, scfg, SIM, wd: Path, nl: str, names: dict, items, reuse_d
         vt = wf.get(names[n])
         if vt is None:
             continue
-        tb_ = max(guard(t, vt, mid, t_trig), getattr(states.get(n), 't_from', 0.0))   # after a skipped glitch
+        tb_ = guard(t, vt, mid, t_trig)
         ts = None
-        if k in ('rise', 'fall'):
-            x1 = _first(crossings(t, vt, mid, k == 'rise'), tb_, t_end)
-            ts = min(tb_, slew_start(t, vt, k, x1, lo, hi)) if x1 is not None else None
+        if k in ('rise', 'fall'):                        # this waveform's own glitch / slew window (not the source's)
+            tf_own, x1, ts = edge_window(t, vt, k, lo, hi, tb_, t_end)
+            tb_ = max(tb_, tf_own)
+            if x1 is not None and ts is not None and not tf_own:
+                ts = min(tb_, ts)                        # as before: a faster level's edge (CDL) starts after tb_
         m = measure(t, tw, t, vt, k, t_trig, t_end, lo, hi, rising, ta, tb_, ts=ts,
                     up=bool(n in states and states[n].pre < mid))
         sn = _safe(n).lower()
         if k in ('rise', 'fall'):
-            ref[f'd_{sn}'], ref[f's_{sn}'] = m.get('d'), m.get('s')
+            ref[f'd_{sn}'] = m.get('d')
+            if not getattr(states.get(n), 'no_slew', False):   # the source measured no slew: none here either
+                ref[f's_{sn}'] = m.get('s') if ts is not None else None
         else:
             ref[f'pk_{sn}'] = m.get('pk')
     return ref
@@ -1488,15 +1538,26 @@ def _two_ref(out: Path, bcfg: dict, full: Optional[dict], full_label: str, log) 
         return None
     tgt = float(bcfg['verify']['target'])
     rows, failed = [], False
+    if full:                                             # every measure of the cut DSPF must be in the full
+        cut = next((L.get('measures') or {} for L in j.get('levels') or [] if L.get('level') == 'dspf'), {})
+        full = dict(full, **{k: None for k in cut if k not in full})   # reference: absent -> 'ref failed'
     for L in j.get('levels') or []:
         got = L.get('measures') or {}
         red = L.get('result') or {}
-        tot = block._compare(full, got, bcfg) if full else None
         info = L['level'] in ('cdl', 'pi')
         st = None
-        if tot is not None:
-            st = 'INFO' if info else ('PASS' if not tot['bad'] else 'FAIL')
-            failed = failed or st == 'FAIL'
+        if L['level'] != 'dspf' and L.get('measures') is None:   # netlist only (not simulated): no total
+            tot = dict(worst=None, err={}, bad=[]) if full else None
+            st = 'not simulated' if full else None
+        else:
+            tot = block._compare(full, got, bcfg) if full else None
+        if tot is not None and st is None:
+            miss = [k for k, e in tot['err'].items() if e == 'ref failed']   # the full reference lacks a measure:
+            if miss and not info:                                         # the total cannot be judged on it
+                tot['bad'] = list(tot['bad']) + miss
+            st = 'INFO' if info else ('PASS' if not tot['bad'] else
+                                      'FAIL' + (f" (reference missing: {', '.join(miss)})" if miss else ''))
+            failed = failed or st.startswith('FAIL')
         short = {'dspf': 'cut DSPF', 'cdl': 'cdl (cut, no parasitics)', 'pi': 'pi (info)'}.get(L['level'], L.get('label', L['level']))
         rows.append(dict(level=L['level'], label=short,
                          reduction=dict(worst=red.get('worst'), status=red.get('status') or

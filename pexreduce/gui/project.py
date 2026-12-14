@@ -443,16 +443,17 @@ def _out_dir(root: Path, cfg_rel: str) -> Path:
     return Path(cfg['output_dir'])
 
 
-def _run_dir(root: Path, cfg_rel: str) -> Path:
+def _run_dir(root: Path, cfg_rel: str, event: str = '') -> Path:
     """the folder whose report / stages / history the GUI shows: the run folder; an internal config with several
-    events: its first event's folder (each event is a run of its own, <output_dir>/<event>)"""
+    events: that event's folder (default its first; each event is a run of its own, <output_dir>/<event>)"""
     from .. import config as C
     cfg, _ = C.load(str(root / cfg_rel))
     out = Path(cfg['output_dir'])
     evs = cfg.get('events') or []
     if cfg.get('mode') == 'internal' and len(evs) > 1:
         from ..internal import _safe
-        return out / _safe(evs[0]['name'])
+        names = [_safe(e['name']) for e in evs]
+        return out / (_safe(event) if event and _safe(event) in names else names[0])
     return out
 
 
@@ -495,13 +496,15 @@ def _cut_ports(out: Path) -> dict:
 _STAGE = _re.compile(r'^stage (\d+): ([^:]+):(.+?)->(\S+)\s+\((\d+) reduced')
 
 
-def stages(root: Path, cfg_rel: str) -> dict:
-    """path stages of the first event: from report/run.json (R / Cg / Cc per stage) or `explain --list`"""
+def stages(root: Path, cfg_rel: str, event: str = '') -> dict:
+    """path stages of an event (default the first): from report/run.json (R / Cg / Cc per stage) or
+    `explain --list`. event: an event name (event mode) or an internal event's folder (several internal events)"""
     import json
-    out = _run_dir(root, cfg_rel)
+    out = _run_dir(root, cfg_rel, event)
     rj = out / 'report' / 'run.json'
     if rj.exists():
-        ev = (json.loads(rj.read_text()).get('events') or [{}])[0]
+        evs = json.loads(rj.read_text()).get('events') or [{}]
+        ev = next((e for e in evs if event and str(e.get('name', '')) == event), evs[0])
         if ev.get('stages'):
             num = lambda s: float(str(s or '0').split()[0] or 0)
             cp = _cut_ports(out)

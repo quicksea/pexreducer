@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.4.2 (2026-12-13)
+
+Fixes from five rounds of outside review (ChatGPT, Gemini) of 0.4.1 and of these fixes. Each report was checked in
+the code first; the last round found no new defect. Reduced netlists for Calibre xACT DSPFs are unchanged.
+
+**Wrong results (fixed).**
+- Internal targets: each waveform (source, cut levels, full DSPF, CDL) finds its own glitch and edge. After a
+  skipped glitch the slew starts at the glitch's return. An edge with no 10 % / 90 % crossing of its own is not
+  given a slew (with a note), and a glitch alone is not an edge.
+- Two references: a level that was only written (not simulated) shows "not simulated" in the total and does not
+  fail the run. A measure the cut has but the full reference lacks fails the total as
+  "FAIL (reference missing: ...)".
+- Reduction:
+  - receivers that share a DSPF node are one hub behind the wire R (was: a 1 mohm short to the driver);
+  - an output port on a receiver's node keeps its name;
+  - a coupling cap with both ends on one net is kept between the compact nodes its ends map to (`Cs_*`; was:
+    twice its value to ground).
+- DSPF readers (memory and stream alike):
+  - indented `+` lines and indented elements are read, and so are CRLF files;
+  - `*|POWER_NET` / `*|INSTANCE_SECTION` are not node lines;
+  - MOSFET `$X=.. $Y=..` and `//` comments are not parameters (a what-if parameter is written before the
+    comment);
+  - a net in two `*|NET` sections is one net (memory) or refused with a message (stream).
+- CDL: `/CELL`, `/ CELL` and `$` comments on X lines.
+- PSF: a crossing is never earlier than its start time; a trace with a non-numeric value is not used.
+- Monitor: a sample exactly on the threshold counts only when the waveform goes on to the other side.
+
+**Caches.** Simulation keys follow includes inside large files too (`.inc`, nested `.lib`; a 1-2 GB DSPF is
+scanned for them in a few seconds, once per process), and the cross-run reuse key follows a large wrapper's
+children. File-version checks also use ctime and inode.
+
+**Also.**
+- CLI: internal mode: `--sim` overrides YAML `dspf.sim: false`; `--netlists pi` writes the pi level; `pi: true`
+  shorthand.
+- Stream engine: init nets that have only R / C are found (a node the polygon netlist still has), and the pick
+  does not depend on earlier `focus()`.
+- Name lookup:
+  - RC counts every pin of a net (not the 12 shown);
+  - nets that differ only in case are one row;
+  - per-event stage numbers;
+  - the pi and internal-event reduced files are found.
+- Pin map index version 3: it is rebuilt on first use.
+- GUI: results are never deleted through a `runs/` that links into or above the project. Readable netlists use
+  unique subckt names and correct nested node names. The gate schematic no longer hangs on R loops.
+
 ## 0.4.1 (2026-12-13)
 
 Fixes from an outside review (Gemini) of 0.4.0, each checked in the code first (one report was not a defect).

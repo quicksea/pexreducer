@@ -184,9 +184,62 @@ def include_tree(text: str, here: Path, depth: int = 0, seen=None) -> List[Path]
             continue
         seen.add(p.resolve())
         out.append(p)
-        if depth < 8 and p.is_file() and p.stat().st_size <= _REUSE_BIG:
-            out += include_tree(p.read_text(errors='replace'), p.parent, depth + 1, seen)
+        if depth < 8 and p.is_file():
+            out += include_tree(include_text(p), p.parent, depth + 1, seen)
     return out
+
+
+_INC_LINE = re.compile(rb'(?im)^\s*\.?(?:include|inc|lib)\s+["\']?[^"\'\s]+["\']?')   # INCLUDE's grammar
+_INC_MEMO: dict = {}    # (path, size, mtime) -> include lines of a large file (scanned once per process)
+
+
+def _inc_lines(data: bytes, end: int) -> List[bytes]:
+    """the include statements in data[:end]: 'inc' / 'lib' found by bytes.find in a lowercase copy (C speed, a
+    1-2 GB DSPF in seconds), each hit checked as the first word of its line, then matched by _INC_LINE"""
+    low, out, seen = data[:end].lower(), [], set()
+    for w in (b'inc', b'lib'):
+        i = low.find(w)
+        while i >= 0:
+            ls = low.rfind(b'\n', 0, i) + 1
+            if ls not in seen and low[ls:i].strip() in (b'', b'.'):
+                seen.add(ls)
+                m = _INC_LINE.match(data, ls, end)
+                if m:
+                    out.append((ls, m.group(0).strip()))
+            i = low.find(w, i + 3)
+    return [x for _, x in sorted(out)]
+
+
+def _sig(st) -> tuple:
+    """a file version: size, modification and change time, inode (a same-size edit with its mtime put back still
+    changes ctime)"""
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino
+
+
+def include_text(p: Path) -> str:
+    """the text of a file to look for its own includes in: the whole file, or for a large one (a big model wrapper,
+    a DSPF) only its include / .inc / .lib statements (INCLUDE's grammar), found by a byte scan in blocks (never
+    the whole file in memory; once per process per file version)"""
+    p = Path(p)
+    st = p.stat()
+    if st.st_size <= _REUSE_BIG:
+        return p.read_text(errors='replace')
+    key = (str(p.resolve()),) + _sig(st)
+    got = _INC_MEMO.get(key)
+    if got is not None:
+        return got
+    keep, tail = [], b''
+    with open(p, 'rb') as f:
+        while True:
+            buf = f.read(16 << 20)
+            data = tail + buf
+            cut = data.rfind(b'\n') + 1 if buf else len(data)   # whole lines; the rest goes with the next block
+            keep += _inc_lines(data, cut)
+            tail = data[cut:]
+            if not buf:
+                break
+    got = _INC_MEMO[key] = b'\n'.join(keep).decode('utf-8', 'replace') + ('\n' if keep else '')
+    return got
 
 
 def _key(workdir: Path, name: str = 'tb.scs', extra=()) -> str:
@@ -224,9 +277,11 @@ def reuse_key(workdir: Path, name: str = 'tb.scs') -> str:
         if not p.exists():
             return f'@missing:{inc}'
         st = p.stat()
-        if st.st_size > _REUSE_BIG:                    # by content too (cached: filehash), so a copy matches
-            from .. import filehash
-            return '@sha:' + filehash.of(p)
+        if st.st_size > _REUSE_BIG:                    # by content too (cached: filehash), so a copy matches,
+            from .. import filehash                     # and the files it includes (as _key: include_tree)
+            kids = [tok(m.group(4), p.parent, depth + 1) for m in INCLUDE.finditer(include_text(p))] \
+                if depth < 8 else []
+            return '@sha:' + filehash.of(p) + ''.join(f'[{k}]' for k in kids)
         data = p.read_bytes()
         body = data.decode('utf-8', 'replace')
         if depth < 8 and INCLUDE.search(body):           # its own includes / .lib by content too (path-free)

@@ -32,6 +32,13 @@ def _owner(node: str) -> Optional[str]:
     return head.rsplit('/', 1)[0] if '/' in head else None
 
 
+def _local(node: str) -> str:
+    """a node's name inside its instance subckt: what follows the instance (_owner) and its '/'
+    (XPE0/XFA0/n1 -> n1; was: after the first '/', XFA0/n1)"""
+    o = _owner(node)
+    return node[len(o) + 1:] if o else node
+
+
 def _san(s: str) -> str:
     return ''.join(ch if ch.isalnum() or ch in '_' else '_' for ch in s)
 
@@ -81,6 +88,7 @@ def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[C
 
     # ---------------------------------------------------------------- instance subckts
     sub_defs, inst_lines = [], {}
+    used_sn = {red.name.upper()}
     for inst in sorted(insts):
         devs = insts[inst]
         cdl_pins = cdl.inst_pins.get(inst.upper(), {}) if cdl else {}
@@ -108,7 +116,7 @@ def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[C
                     sp = sup.get(n.upper(), n)
                     pins[sp] = n
                     terms.append(sp)
-                    tn = tied[role].split('/', 1)[1]
+                    tn = _local(tied[role])
                     if f'{tn}->{sp}' not in tied_note:
                         tied_note.append(f'{tn}->{sp}')
                 elif role in tied:                                   # keep the tied input visible
@@ -118,19 +126,20 @@ def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[C
                         tied_note.append(f'{local[key]}={tied[role]}->{n}')
                     terms.append(local[key])
                 elif _owner(n) == inst and n not in exported[inst]:
-                    terms.append(n.split('/', 1)[1])
+                    terms.append(_local(n))
                 else:
                     if n not in local:
                         local[n] = pin_for(n, net_of(n))
                     terms.append(local[n])
-            lname = 'M' + d.name.split('/', 1)[1][1:] if '/' in d.name else d.name
+            loc = d.name.rsplit('/', 1)[1] if '/' in d.name else d.name     # the local name, as _owner splits
+            lname = loc if loc[:1] in 'Mm' else 'M' + loc                    # (was: first '/', first char cut)
             params = ' '.join(f'{k}={v}' for k, v in d.params.items())
             body.append(f'{lname} {" ".join(terms)} {d.model} {params}'.rstrip())
         for e in in_inst.get(inst, []):
             ns = []
             for n in (e.n1, e.n2):
                 if _owner(n) == inst and n not in exported[inst]:
-                    ns.append(n.split('/', 1)[1])
+                    ns.append(_local(n))
                 elif is_sup(n) or n == red.ground:
                     ns.append(sup.get(n.upper(), n))
                     if ns[-1] not in pins:
@@ -143,7 +152,11 @@ def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[C
             body.append(f'{e.name} {ns[0]} {ns[1]} {val:.6g}')
         order = [p for p in (cdl.masters.get(master, []) if master else []) if p in pins]
         order += [p for p in pins if p not in order]
-        sname = f'{(cdl.short(master) if master else "cell")}_{inst}'
+        base_ = f'{(cdl.short(master) if master else "cell")}_{inst}'.replace('/', '_')   # a subckt name, unique
+        sname, k_ = base_, 2                                                   # (XA/XB and XA_XB: two names)
+        while sname.upper() in used_sn:
+            sname = f'{base_}_{k_}'; k_ += 1
+        used_sn.add(sname.upper())
         title = f'* {inst}: {master or "layout cell"}; extracted MOSFETs (unchanged) + in-cell parasitics'
         sub_defs.append('\n'.join([title, f'.subckt {sname} {" ".join(order)}', *body, f'.ends {sname}']))
         role = 'path' if any(d.name in sel.path_devices for d in devs) else 'load'
@@ -153,14 +166,14 @@ def write(red: Circuit, path, *, sel, event, toggling: Set[str], cdl: Optional[C
     if node_paths is not None:                           # every node of red -> its path in this netlist (monitor:)
         for n in red.nodes:
             o = _owner(n)
-            node_paths[n] = f'{o}.{n.split("/", 1)[1]}' if (o in insts and n not in exported[o]) else n
+            node_paths[n] = f'{o}.{_local(n)}' if (o in insts and n not in exported[o]) else n
     if node_map is not None:
         for n, nd in red.nodes.items():
             if nd.net in node_map:
                 continue
             o = _owner(n)
             if o in insts and n not in exported[o]:
-                node_map[nd.net] = f'{o}.{n.split("/", 1)[1]}'
+                node_map[nd.net] = f'{o}.{_local(n)}'
             else:
                 node_map[nd.net] = n
 
